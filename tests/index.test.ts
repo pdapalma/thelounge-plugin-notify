@@ -109,17 +109,31 @@ function fakeApi(dir: string) {
 }
 
 /**
+ * A channel object shaped like server/models/chan.ts. `pushMessage` is what
+ * PublicClient.sendMessage actually calls in production
+ * (`chan.pushMessage(this.client, new Msg(...))`) — a fake without it would
+ * pass tests while a real Lounge would throw, which is exactly the gap that
+ * let the wrong `input` signature slip through review undetected.
+ */
+function fakeChan(id: number) {
+  return { id, pushMessage: vi.fn() };
+}
+
+/**
  * A network object shaped like server/models/network.ts: uuid/name/irc are
  * plain mutable properties (Network.edit() mutates the same instance in
- * place) and getLobby() reads the current lobby off `this`, so a test can
- * simulate a rename or a lobby change after the tracker was built.
+ * place), `channels` mirrors the real array (unused by the plugin, kept for
+ * fidelity), and getLobby() reads the current lobby off `this`, so a test
+ * can simulate a rename or a lobby change after the tracker was built.
  */
 function fakeNetwork(uuid: string, name: string, lobbyId: number | null, irc: unknown) {
+  const lobby = lobbyId === null ? null : fakeChan(lobbyId);
   return {
     uuid,
     name,
     irc,
-    lobby: lobbyId === null ? null : { id: lobbyId },
+    channels: lobby ? [lobby] : [],
+    lobby,
     getLobby(this: { lobby: unknown }) {
       return this.lobby;
     },
@@ -129,7 +143,12 @@ function fakeNetwork(uuid: string, name: string, lobbyId: number | null, irc: un
 function fakeClient(user: string, networks: unknown[], extra: Record<string, unknown> = {}) {
   return {
     name: user,
-    sendMessage: vi.fn(),
+    // Mirrors PublicClient.sendMessage(text, chan): chan.pushMessage(...).
+    // A `chan` that isn't actually a Chan — e.g. the whole {network, chan}
+    // target passed by mistake — throws here exactly as it would for real.
+    sendMessage: vi.fn((text: string, chan: { pushMessage: (msg: unknown) => void }) => {
+      chan.pushMessage({ text });
+    }),
     client: { networks, ...extra },
   };
 }
@@ -162,7 +181,7 @@ describe("plugin entry point", () => {
     plugin.onServerStart(api as never);
 
     const client = fakeClient("arthur", []);
-    const chan = { id: 1 };
+    const chan = fakeChan(1);
 
     commands.get("notify")!.input(client, { network: undefined, chan }, "notify", ["explode"]);
 
@@ -181,7 +200,7 @@ describe("plugin entry point", () => {
 
     // A non-lobby channel of BrasIRC: nothing about `chan` matches networkB
     // except that The Lounge itself resolved this command against it.
-    const chan = { id: 999 };
+    const chan = fakeChan(999);
     commands.get("notify")!.input(client, { network: networkB, chan }, "notify", ["add", "alice"]);
 
     const lastMessage = String(client.sendMessage.mock.calls.at(-1)![0]);
@@ -206,7 +225,7 @@ describe("plugin entry point", () => {
     const client = fakeClient("arthur", [networkA, networkB]);
 
     // The command only targets B, but both should get a tracker.
-    commands.get("notify")!.input(client, { network: networkB, chan: { id: 2 } }, "notify", ["list"]);
+    commands.get("notify")!.input(client, { network: networkB, chan: fakeChan(2) }, "notify", ["list"]);
 
     expect(trackerInstances).toHaveLength(2);
     const libera = trackerInstances.find((t) => t.irc === networkA.irc);
@@ -220,7 +239,7 @@ describe("plugin entry point", () => {
     const network = fakeNetwork("net-uuid-1", "Libera", 1, new FakeIrc());
     const client = fakeClient("arthur", [network]);
 
-    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]);
 
     const store = createStore(dir);
     expect(store.list("arthur", "net-uuid-1")).toEqual(["alice"]);
@@ -234,8 +253,8 @@ describe("plugin entry point", () => {
     const network = fakeNetwork("net-remove-1", "Libera", 1, new FakeIrc());
     const client = fakeClient("arthur", [network]);
 
-    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
-    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["rm", "alice"]);
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]);
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["rm", "alice"]);
 
     expect(trackerInstances[0].unwatch).toHaveBeenCalledWith("alice");
     const store = createStore(dir);
@@ -249,9 +268,9 @@ describe("plugin entry point", () => {
     const network = fakeNetwork("net-list-1", "Libera", 1, new FakeIrc());
     const client = fakeClient("arthur", [network]);
 
-    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]);
     trackerInstances[0].fire("online", { nick: "alice" });
-    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["list"]);
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["list"]);
 
     const lastMessage = String(client.sendMessage.mock.calls.at(-1)![0]);
     expect(lastMessage).toContain("alice");
@@ -267,12 +286,13 @@ describe("plugin entry point", () => {
     const client = fakeClient("arthur", [network], { manager: { webPush: { push } } });
 
     // Command is typed in some other channel (#help, id 7), not the lobby.
-    commands.get("notify")!.input(client, { network, chan: { id: 7 } }, "notify", ["add", "alice"]);
+    const invokingChan = fakeChan(7);
+    commands.get("notify")!.input(client, { network, chan: invokingChan }, "notify", ["add", "alice"]);
 
     // Simulate the user renaming the network and the lobby channel object
     // being recreated (e.g. after a reconnect) before the presence event.
     network.name = "Libera Chat";
-    network.lobby = { id: 42 };
+    network.lobby = fakeChan(42);
 
     trackerInstances[0].fire("online", { nick: "alice" });
 
@@ -280,7 +300,7 @@ describe("plugin entry point", () => {
     const notification = calls.find((c) => String(c[0]).includes("alice is now online"));
     expect(notification).toBeDefined();
     expect(notification![1]).toBe(network.lobby);
-    expect(notification![1]).not.toEqual({ id: 7 });
+    expect(notification![1]).not.toBe(invokingChan);
 
     expect(push).toHaveBeenCalledTimes(1);
     const [, payload] = push.mock.calls[0];
@@ -295,7 +315,7 @@ describe("plugin entry point", () => {
     const network = fakeNetwork("net-nolobby-1", "Libera", null, new FakeIrc());
     const client = fakeClient("arthur", [network], { manager: { webPush: { push } } });
 
-    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]);
     trackerInstances[0].fire("online", { nick: "alice" });
 
     expect(push).not.toHaveBeenCalled();
@@ -309,9 +329,9 @@ describe("plugin entry point", () => {
     const network = fakeNetwork("net-limit-1", "Libera", 1, new FakeIrc());
     const client = fakeClient("arthur", [network]);
 
-    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]);
     trackerInstances[0].setNextWatchResult({ ok: false, reason: "limit", limit: 5 });
-    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "bob"]);
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "bob"]);
 
     const lastMessage = String(client.sendMessage.mock.calls.at(-1)![0]);
     expect(lastMessage).toContain("5");
@@ -325,9 +345,9 @@ describe("plugin entry point", () => {
     const network = fakeNetwork("net-stopped-1", "Libera", 1, new FakeIrc());
     const client = fakeClient("arthur", [network]);
 
-    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]);
     trackerInstances[0].setNextWatchResult({ ok: false, reason: "stopped" });
-    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "bob"]);
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "bob"]);
 
     const lastMessage = String(client.sendMessage.mock.calls.at(-1)![0]);
     expect(lastMessage.toLowerCase()).not.toContain("limit");
@@ -347,7 +367,7 @@ describe("plugin entry point", () => {
     const client = fakeClient("arthur", [network]);
 
     expect(() =>
-      commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]),
+      commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]),
     ).not.toThrow();
 
     const lastMessage = String(client.sendMessage.mock.calls.at(-1)![0]);
@@ -362,14 +382,14 @@ describe("plugin entry point", () => {
     const network = fakeNetwork("net-savefail-2", "Libera", 1, new FakeIrc());
     const client = fakeClient("arthur", [network]);
 
-    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]);
 
     storeOverrides.remove = () => {
       throw new Error("disk full");
     };
 
     expect(() =>
-      commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["rm", "alice"]),
+      commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["rm", "alice"]),
     ).not.toThrow();
 
     const lastMessage = String(client.sendMessage.mock.calls.at(-1)![0]);
@@ -389,7 +409,7 @@ describe("plugin entry point", () => {
     const client = fakeClient("arthur", [network]);
 
     expect(() =>
-      commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["list"]),
+      commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["list"]),
     ).not.toThrow();
 
     expect(api.Logger.error).toHaveBeenCalled();
@@ -406,7 +426,7 @@ describe("plugin entry point", () => {
     const network = fakeNetwork("net-rebuild-1", "Libera", 1, irc);
     const client = fakeClient("arthur", [network]);
 
-    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]);
     expect(trackerInstances).toHaveLength(1);
     const first = trackerInstances[0];
 
@@ -425,6 +445,34 @@ describe("plugin entry point", () => {
     expect(second.resubscribe).toHaveBeenCalledTimes(1);
   });
 
+  it("rebuilds immediately when a command finds the network's irc object has changed", () => {
+    const { commands, api } = fakeApi(dir);
+    plugin.onServerStart(api as never);
+
+    const ircA = new FakeIrc();
+    const network = fakeNetwork("net-swap-1", "Libera", 1, ircA);
+    const client = fakeClient("arthur", [network]);
+
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]);
+    expect(trackerInstances).toHaveLength(1);
+    const first = trackerInstances[0];
+
+    // Nothing in this Lounge version is known to swap `.irc` (see the
+    // comment on ensureNetworkTracker), but the guard must hold regardless:
+    // a command that finds a different irc object rebuilds right away,
+    // rather than waiting for a "registered" that may already have fired on
+    // the new object before this command ever ran.
+    const ircB = new FakeIrc();
+    network.irc = ircB;
+
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["list"]);
+
+    expect(first.stop).toHaveBeenCalledTimes(1);
+    expect(trackerInstances).toHaveLength(2);
+    expect(trackerInstances[1].irc).toBe(ircB);
+    expect(trackerInstances[1].watch).toHaveBeenCalledWith("alice");
+  });
+
   it("suspends the tracker when the network closes", () => {
     const { commands, api } = fakeApi(dir);
     plugin.onServerStart(api as never);
@@ -433,7 +481,7 @@ describe("plugin entry point", () => {
     const network = fakeNetwork("net-close-1", "Libera", 1, irc);
     const client = fakeClient("arthur", [network]);
 
-    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]);
     const tracker = trackerInstances[0];
 
     irc.fire("close", {});

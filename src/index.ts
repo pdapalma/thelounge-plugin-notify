@@ -33,6 +33,9 @@ type CommandTarget = { network: unknown; chan: unknown };
 
 type TrackerEntry = {
   tracker: PresenceTracker;
+  /** The irc object this tracker was built against, so a later command can
+   * detect that it changed underneath us (see ensureNetworkTracker). */
+  irc: NetworkHandle["irc"];
   /**
    * Whether a "registered" event has already triggered one rebuild since
    * this entry was created. See ensureNetworkTracker for why this matters.
@@ -118,15 +121,20 @@ function buildTracker(
  * triggers a full rebuild (recreating the tracker so backend selection is
  * re-derived from ISUPPORT, which may not have been known yet at creation
  * time — e.g. a command racing a reconnect). Every "registered" after that
- * first one is an ordinary reconnect and only needs `resubscribe()`.
+ * first one is an ordinary reconnect and only needs `resubscribe()`. A
+ * rebuild always reseeds from the store rather than the old tracker's
+ * `list()`: the store is the single source of truth, using it unifies this
+ * path with the ordinary restore path, and it avoids depending on the state
+ * of a tracker that is about to be stopped.
  *
- * The tracker's `irc` object is not expected to change identity for the
- * life of a network in this Lounge version — confirmed by reading
- * server/models/network.ts: `createIrcFramework` (which does `this.irc = new
- * IrcFramework.Client(...)`) runs exactly once, in `connectToNetwork`, and
- * `Network.edit()` mutates the same instance in place without touching
- * `.irc`. So this does not defend against a swapped `irc` object; there is
- * no known path that produces one.
+ * I found no code path in this Lounge version that replaces a network's
+ * `irc` object after creation (`createIrcFramework`, which does `this.irc =
+ * new IrcFramework.Client(...)`, runs exactly once, in `connectToNetwork`,
+ * and `Network.edit()` mutates the same instance without touching `.irc`) —
+ * but this still guards against it: every command compares the tracked
+ * entry's `irc` against the network's current one, and rebuilds immediately
+ * on a mismatch rather than waiting for a "registered" that may already have
+ * fired on the new object before this command ever ran.
  */
 function ensureNetworkTracker(
   user: string,
@@ -137,8 +145,32 @@ function ensureNetworkTracker(
 ): PresenceTracker {
   const k = key(user, handle.uuid);
   const existing = trackers.get(k);
-  if (existing) return existing.tracker;
 
+  if (existing) {
+    if (existing.irc === handle.irc) return existing.tracker;
+    existing.tracker.stop();
+  }
+
+  return buildAndTrack(k, user, handle, client, api, store);
+}
+
+/**
+ * Builds a fresh tracker for (user, network), records it, and — since this
+ * only ever runs for a network we have never seen before or whose `irc`
+ * object just changed — wires "registered"/"close" onto that (possibly new)
+ * irc object. The "registered" handler's own rebuild deliberately does not
+ * call back into this: it rebuilds on the *same* irc object, which already
+ * has these listeners, and re-attaching them there would double-fire every
+ * future rebuild and suspend.
+ */
+function buildAndTrack(
+  k: string,
+  user: string,
+  handle: NetworkHandle,
+  client: LoungeClient,
+  api: PluginApi,
+  store: WatchStore,
+): PresenceTracker {
   let seedNicks: string[] = [];
   try {
     seedNicks = store.list(user, handle.uuid);
@@ -154,7 +186,7 @@ function ensureNetworkTracker(
   }
 
   const tracker = buildTracker(handle, client, api, seedNicks);
-  trackers.set(k, { tracker, rebuiltOnce: false });
+  trackers.set(k, { tracker, irc: handle.irc, rebuiltOnce: false });
 
   handle.irc.on("registered", () => {
     const current = trackers.get(k);
@@ -167,10 +199,18 @@ function ensureNetworkTracker(
 
     const fresh = handle.refresh();
     if (!fresh) return;
-    const nicks = current.tracker.list().map((e) => e.nick);
     current.tracker.stop();
+
+    let nicks: string[] = [];
+    try {
+      nicks = store.list(user, fresh.uuid);
+    } catch (error) {
+      api.Logger.error(
+        "notify: failed to load watch list for " + user + ": " + String(error),
+      );
+    }
     const rebuilt = buildTracker(fresh, client, api, nicks);
-    trackers.set(k, { tracker: rebuilt, rebuiltOnce: true });
+    trackers.set(k, { tracker: rebuilt, irc: fresh.irc, rebuiltOnce: true });
   });
 
   handle.irc.on("close", () => {
