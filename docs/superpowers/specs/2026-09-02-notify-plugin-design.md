@@ -96,8 +96,16 @@ It is designed to be extracted into its own package later without dragging any
 
 `adapters/` exists because `network.irc` and `client.manager.webPush` are
 **not public API**. Concentrating those reaches into thin modules means an
-upgrade breaks in one known place, and the rest of the tests never simulate
-The Lounge.
+upgrade to them breaks in one known place, and the rest of the tests never
+simulate The Lounge.
+
+`src/index.ts` is also part of that seam, not exempt from it: it knows the
+`input(client, {network, chan}, cmd, args)` shape the plugin command
+dispatcher actually uses, calls `client.sendMessage` directly, and subscribes
+to irc-framework's `registered`/`close` event names by hand to drive the
+tracker's lifecycle. That is defensible — wiring has to know the shape of
+what it wires together — but it means an upstream change can break in three
+files, not two.
 
 ## Backend cascade
 
