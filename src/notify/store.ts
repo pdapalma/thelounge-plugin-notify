@@ -10,14 +10,21 @@ export interface WatchStore {
 /** On disk: { "<network uuid>": ["nick", ...] } */
 type UserFile = Record<string, string[]>;
 
+function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && "code" in error;
+}
+
 /**
  * Watch lists on disk, one JSON per user.
  *
  * Networks are keyed by uuid rather than name: the user can rename a network,
  * and a rename must not silently drop their list.
  *
- * A file that cannot be parsed is treated as empty. Losing a watch list is a
- * small harm; refusing to start the plugin is a larger one.
+ * A missing file (first run) or one that fails to parse (already-lost data)
+ * is treated as empty. Any other read failure — a permission or I/O error —
+ * propagates instead: a healthy file that is merely unreadable right now must
+ * never be treated as empty, since the next write would silently overwrite it
+ * with a fresh, near-empty one.
  */
 export function createStore(dir: string): WatchStore {
   mkdirSync(dir, { recursive: true });
@@ -26,8 +33,18 @@ export function createStore(dir: string): WatchStore {
     join(dir, `${user.replace(/[^\w.-]/g, "_")}.json`);
 
   const read = (user: string): UserFile => {
+    let raw: string;
     try {
-      const parsed: unknown = JSON.parse(readFileSync(pathFor(user), "utf8"));
+      raw = readFileSync(pathFor(user), "utf8");
+    } catch (error) {
+      if (isErrnoException(error) && error.code === "ENOENT") {
+        return {};
+      }
+      throw error;
+    }
+
+    try {
+      const parsed: unknown = JSON.parse(raw);
       return parsed && typeof parsed === "object" ? (parsed as UserFile) : {};
     } catch {
       return {};
@@ -58,8 +75,10 @@ export function createStore(dir: string): WatchStore {
     remove(user, network, nick) {
       const data = read(user);
       const nicks = Array.isArray(data[network]) ? data[network] : [];
-      data[network] = nicks.filter((n) => n !== nick);
-      write(user, data);
+      if (nicks.includes(nick)) {
+        data[network] = nicks.filter((n) => n !== nick);
+        write(user, data);
+      }
     },
   };
 }
