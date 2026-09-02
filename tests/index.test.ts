@@ -8,13 +8,15 @@ import { FakeIrc } from "./fakes/irc.js";
 // WatchResult handling, resubscribe/rebuild-on-registered, notification
 // destination) can be exercised without going through a real backend or IRC
 // numerics — those are already covered by tests/presence/tracker.test.ts.
-// Each fake tracker records its options, exposes the irc it was built
-// against (so a test can tell which network a given instance belongs to),
-// and lets a test fire "online"/"offline" the same way the real one would.
+// Each fake tracker records the options it was built with (so a test can
+// trigger onLimitReached, the same way the real backend does at an arbitrary
+// later moment), exposes the irc it was built against (so a test can tell
+// which network a given instance belongs to), and lets a test fire
+// "online"/"offline" the same way the real tracker would emit them.
 type FakeTracker = ReturnType<typeof makeFakeTracker>;
 const trackerInstances: FakeTracker[] = [];
 
-function makeFakeTracker(irc: unknown) {
+function makeFakeTracker(irc: unknown, options: { onLimitReached?: (nick: string) => void }) {
   const listeners = new Map<string, ((e: { nick: string }) => void)[]>();
   const watched = new Map<string, boolean>();
   let nextWatchResult: unknown;
@@ -53,15 +55,22 @@ function makeFakeTracker(irc: unknown) {
       }
       for (const l of listeners.get(event) ?? []) l(data);
     },
+    /** Fires the limit-refusal callback, the same way a backend does at an
+     * arbitrary later moment when the server refuses a subscription. */
+    fireLimitReached(nick: string) {
+      options.onLimitReached?.(nick);
+    },
   };
 }
 
 vi.mock("../src/presence/tracker.js", () => ({
-  createTracker: vi.fn((irc: unknown) => {
-    const tracker = makeFakeTracker(irc);
-    trackerInstances.push(tracker);
-    return tracker;
-  }),
+  createTracker: vi.fn(
+    (irc: unknown, options: { onLimitReached?: (nick: string) => void } = {}) => {
+      const tracker = makeFakeTracker(irc, options);
+      trackerInstances.push(tracker);
+      return tracker;
+    },
+  ),
 }));
 
 // store.ts is used for real by default, so persistence tests exercise the
@@ -307,6 +316,55 @@ describe("plugin entry point", () => {
     expect(payload).toMatchObject({ chanId: 42, title: "Libera Chat", body: "alice is now online" });
   });
 
+  it("delivers an offline notification to the network's current lobby, not the invoking channel", () => {
+    const { commands, api } = fakeApi(dir);
+    plugin.onServerStart(api as never);
+
+    const network = fakeNetwork("net-offline-1", "Libera", 43, new FakeIrc());
+    const client = fakeClient("arthur", [network]);
+
+    const invokingChan = fakeChan(8);
+    commands.get("notify")!.input(client, { network, chan: invokingChan }, "notify", ["add", "alice"]);
+
+    // The lobby channel object changes between tracker creation and the
+    // presence event (e.g. a reconnect recreated it) — a captured channel
+    // would deliver into the stale object and fail this assertion.
+    network.lobby = fakeChan(43);
+
+    trackerInstances[0].fire("offline", { nick: "alice" });
+
+    const notification = client.sendMessage.mock.calls.find((c) => String(c[0]).includes("alice went offline"));
+    expect(notification).toBeDefined();
+    expect(notification![1]).toBe(network.lobby);
+    expect(notification![1]).not.toBe(invokingChan);
+  });
+
+  it("delivers a limit refusal to the network's current lobby with the current name, long after the command that created the tracker", () => {
+    const { commands, api } = fakeApi(dir);
+    plugin.onServerStart(api as never);
+
+    const network = fakeNetwork("net-limitnotify-1", "Libera", 44, new FakeIrc());
+    const client = fakeClient("arthur", [network]);
+
+    const invokingChan = fakeChan(9);
+    commands.get("notify")!.input(client, { network, chan: invokingChan }, "notify", ["add", "alice"]);
+
+    // Simulate time passing: the network gets renamed and its lobby channel
+    // object changes before the backend ever refuses a subscription. This is
+    // exactly the stale-capture scenario: onLimitReached is handed to
+    // createTracker once, up front, and fires at an arbitrary later moment.
+    network.name = "Libera Chat";
+    network.lobby = fakeChan(44);
+
+    trackerInstances[0].fireLimitReached("bob");
+
+    const notification = client.sendMessage.mock.calls.find((c) => String(c[0]).includes("bob"));
+    expect(notification).toBeDefined();
+    expect(String(notification![0])).toContain("Libera Chat");
+    expect(notification![1]).toBe(network.lobby);
+    expect(notification![1]).not.toBe(invokingChan);
+  });
+
   it("warns and skips push when a network has no lobby channel", () => {
     const { commands, api } = fakeApi(dir);
     plugin.onServerStart(api as never);
@@ -316,9 +374,13 @@ describe("plugin entry point", () => {
     const client = fakeClient("arthur", [network], { manager: { webPush: { push } } });
 
     commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]);
+    const callsBeforeEvent = client.sendMessage.mock.calls.length;
     trackerInstances[0].fire("online", { nick: "alice" });
 
     expect(push).not.toHaveBeenCalled();
+    // No lobby to deliver the message into either — dropped, not sent
+    // anywhere, but still logged rather than silently lost.
+    expect(client.sendMessage.mock.calls.length).toBe(callsBeforeEvent);
     expect(api.Logger.warn).toHaveBeenCalled();
   });
 

@@ -57,12 +57,16 @@ function key(user: string, uuid: string): string {
 }
 
 /** Delivers a plugin message into a network's own lobby, not into whatever
- * channel happened to be open when some earlier command ran. Silently does
- * nothing if the lobby cannot currently be found — there is nowhere else
- * defensible to put it. */
-function notifyLobby(client: LoungeClient, handle: NetworkHandle, text: string): void {
+ * channel happened to be open when some earlier command ran. Logs a warning
+ * and drops the message if the lobby cannot currently be found — there is
+ * nowhere else defensible to put it, but a notification the user never sees
+ * must not also be invisible to whoever operates the server. */
+function notifyLobby(client: LoungeClient, handle: NetworkHandle, api: PluginApi, text: string): void {
   const chan = handle.getLobbyChan();
-  if (chan === null || chan === undefined) return;
+  if (chan === null || chan === undefined) {
+    api.Logger.warn("notify: " + handle.name + " has no lobby channel; message dropped: " + text);
+    return;
+  }
   client.sendMessage(text, chan);
 }
 
@@ -84,14 +88,14 @@ function buildTracker(
   const tracker = createTracker(handle.irc, {
     onLimitReached: (nick) => {
       const fresh = handle.refresh() ?? handle;
-      notifyLobby(client, fresh, fresh.name + " refused " + nick + ": its watch list is full.");
+      notifyLobby(client, fresh, api, fresh.name + " refused " + nick + ": its watch list is full.");
     },
   });
 
   tracker.on("online", ({ nick }) => {
     const fresh = handle.refresh() ?? handle;
     const text = nick + " is now online";
-    notifyLobby(client, fresh, text);
+    notifyLobby(client, fresh, api, text);
     if (fresh.lobbyId !== null) {
       sendPush(client, { chanId: fresh.lobbyId, title: fresh.name, body: text });
     } else {
@@ -101,7 +105,7 @@ function buildTracker(
 
   tracker.on("offline", ({ nick }) => {
     const fresh = handle.refresh() ?? handle;
-    notifyLobby(client, fresh, nick + " went offline");
+    notifyLobby(client, fresh, api, nick + " went offline");
   });
 
   for (const nick of seedNicks) tracker.watch(nick);
@@ -181,6 +185,7 @@ function buildAndTrack(
     notifyLobby(
       client,
       handle,
+      api,
       "Could not load your saved watch list for " + handle.name + "; starting empty.",
     );
   }
