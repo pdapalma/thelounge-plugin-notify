@@ -3,13 +3,20 @@ import type { IrcClient } from "./types.js";
 export type Casemapping = "rfc1459" | "ascii";
 
 /**
- * Reads CASEMAPPING off ISUPPORT. Anything other than exactly `"ascii"` —
+ * Reads CASEMAPPING off ISUPPORT. Anything other than `"ascii"` —
  * including `"rfc1459-strict"`, any other value, or the token being absent —
  * defaults to `"rfc1459"`, the mapping IRC has assumed since before
  * CASEMAPPING existed and the one most networks still advertise.
+ *
+ * The value is lowercased before comparing: irc-framework uppercases only
+ * the ISUPPORT token *name*, not its value (`registration.js`), so a server
+ * sending `CASEMAPPING=ASCII` must still match — this is normalizing a
+ * fixed protocol keyword, not folding a nick, so `toLowerCase()` is exactly
+ * right here, unlike in `foldNick` below.
  */
 export function casemappingOf(irc: IrcClient): Casemapping {
-  return irc.network.supports("CASEMAPPING") === "ascii" ? "ascii" : "rfc1459";
+  const value = irc.network.supports("CASEMAPPING");
+  return typeof value === "string" && value.toLowerCase() === "ascii" ? "ascii" : "rfc1459";
 }
 
 /**

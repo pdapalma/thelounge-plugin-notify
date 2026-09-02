@@ -452,6 +452,30 @@ describe("presence tracker", () => {
     expect(tracker.watch("c")).toEqual({ ok: true });
   });
 
+  it("frees the slot when MONITOR refuses a subscription, mirroring WATCH", () => {
+    // MONITOR's advertised limit is not necessarily the server's real one
+    // (irc-framework's ERR_MONLISTFULL handling is parsed off the raw line —
+    // see monitor.ts and monlistfull-parser.ts), so this is the same
+    // "server refuses past what it advertised" case as WATCH above, just
+    // reached through the raw event instead of an unknown-command numeric.
+    const irc = new FakeIrc({ MONITOR: "2" });
+    const onLimitReached = vi.fn();
+    const tracker = createTracker(irc, { onLimitReached });
+
+    expect(tracker.watch("a")).toEqual({ ok: true });
+    expect(tracker.watch("b")).toEqual({ ok: true });
+    irc.fire("raw", {
+      line: ":irc.example.net 734 me 2 b :Monitor list is full.",
+      from_server: true,
+    });
+
+    expect(tracker.list()).toEqual([{ nick: "a", online: false }]);
+    expect(onLimitReached).toHaveBeenCalledWith("b");
+
+    // With "b" freed, a genuinely new nick fits within the limit of 2.
+    expect(tracker.watch("c")).toEqual({ ok: true });
+  });
+
   // --- Fix round 1 addendum: minors ---
 
   it("uses the injected now(), not the system clock, to decide the flap window", () => {

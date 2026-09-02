@@ -15,6 +15,13 @@ describe("casemappingOf", () => {
   it("reads ascii only when the server says exactly 'ascii'", () => {
     expect(casemappingOf(new FakeIrc({ CASEMAPPING: "ascii" }))).toBe("ascii");
   });
+
+  it("reads ascii regardless of the value's case", () => {
+    // irc-framework uppercases only the ISUPPORT token name, not its value,
+    // so a server sending CASEMAPPING=ASCII must still be read as ascii.
+    expect(casemappingOf(new FakeIrc({ CASEMAPPING: "ASCII" }))).toBe("ascii");
+    expect(casemappingOf(new FakeIrc({ CASEMAPPING: "Ascii" }))).toBe("ascii");
+  });
 });
 
 describe("foldNick", () => {
