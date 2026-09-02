@@ -1,7 +1,8 @@
-import { handleOf, networksOf, type NetworkHandle } from "./adapters/thelounge.js";
+import { handleOf, networksOf, userNameOf, type NetworkHandle } from "./adapters/thelounge.js";
 import { sendPush } from "./adapters/push.js";
 import { parseCommand } from "./notify/command.js";
 import { createStore, type WatchStore } from "./notify/store.js";
+import { casemappingOf } from "./presence/casefold.js";
 import { createTracker, type PresenceTracker } from "./presence/tracker.js";
 
 type PluginApi = {
@@ -15,7 +16,6 @@ type PluginApi = {
 };
 
 type LoungeClient = {
-  name?: string;
   sendMessage: (text: string, chan: unknown) => void;
 };
 
@@ -110,22 +110,23 @@ function buildTracker(
 /**
  * Gets (building if necessary) the tracker for one user's one network.
  *
- * Built eagerly rather than waiting for the network's "registered" event: on
- * the overwhelmingly common path — a command arrives on an already-connected
- * network — waiting for "registered" would mean waiting for the *next*
+ * Built eagerly rather than waiting for a signal that registration finished:
+ * on the overwhelmingly common path — a command arrives on an
+ * already-connected network — waiting would mean waiting for the *next*
  * reconnect, which for a stable connection may be days away, silently
  * leaving the user unwatched in the meantime. Instead this builds
  * immediately with whatever backend `createTracker` currently selects, and
- * rebuilds unconditionally on every "registered" after that — not just the
- * first. Backend selection may have been premature at creation time (e.g. a
- * command racing a reconnect), and ISUPPORT can genuinely change *after* an
- * earlier reconnect too (a server upgrade, a `Network.edit()` to a
- * different host, a round-robin DNS pool landing on a differently-capable
- * server): re-deriving it only once would leave that later change pinned
- * forever. `resubscribe()` already clears `state`/`announced`/`lastReported`
- * on every reconnect (src/presence/tracker.ts), so for that bookkeeping and
- * for backend selection a full rebuild is behaviorally equivalent to it —
- * one extra allocation per reconnect, correct for every ordering.
+ * rebuilds unconditionally every time ISUPPORT is (re)parsed after that —
+ * not just the first time. Backend selection may have been premature at
+ * creation time (e.g. a command racing a reconnect), and ISUPPORT can
+ * genuinely change *after* an earlier reconnect too (a server upgrade, a
+ * `Network.edit()` to a different host, a round-robin DNS pool landing on a
+ * differently-capable server): re-deriving it only once would leave that
+ * later change pinned forever. `resubscribe()` already clears
+ * `state`/`announced`/`lastReported` on every reconnect
+ * (src/presence/tracker.ts), so for that bookkeeping and for backend
+ * selection a full rebuild is behaviorally equivalent to it — one extra
+ * allocation per reconnect, correct for every ordering.
  *
  * It is not equivalent for the watched-nick list, and that difference is
  * deliberate, not incidental: a rebuild always reseeds from the store
@@ -145,8 +146,7 @@ function buildTracker(
  * and `Network.edit()` mutates the same instance without touching `.irc`) —
  * but this still guards against it: every command compares the tracked
  * entry's `irc` against the network's current one, and rebuilds immediately
- * on a mismatch rather than waiting for a "registered" that may already have
- * fired on the new object before this command ever ran.
+ * on a mismatch rather than waiting for the next reconnect signal.
  */
 function ensureNetworkTracker(
   user: string,
@@ -169,11 +169,24 @@ function ensureNetworkTracker(
 /**
  * Builds a fresh tracker for (user, network), records it, and — since this
  * only ever runs for a network we have never seen before or whose `irc`
- * object just changed — wires "registered"/"close" onto that (possibly new)
- * irc object. The "registered" handler's own rebuild deliberately does not
- * call back into this: it rebuilds on the *same* irc object, which already
- * has these listeners, and re-attaching them there would double-fire every
- * future rebuild and suspend.
+ * object just changed — wires the rebuild trigger and "close" onto that
+ * (possibly new) irc object.
+ *
+ * The rebuild trigger is irc-framework's `"server options"` event, not
+ * `"registered"`. Checked against irc-framework's own source
+ * (`commands/handlers/registration.js`): `RPL_WELCOME` (001, which is what
+ * fires `"registered"`) arrives *before* any `RPL_ISUPPORT` (005) line, so
+ * rebuilding on `"registered"` would re-derive the backend from whatever
+ * ISUPPORT tokens the *previous* session left behind — irc-framework never
+ * resets `irc.network` between sessions — making the rebuild permanently one
+ * reconnect behind, exactly the bug this rebuild exists to fix.
+ * `RPL_ISUPPORT`'s handler emits `"server options"` once per 005 line *after*
+ * updating `irc.network.options`, which is the actual signal to wait for.
+ * A server can send several 005 lines in one burst, so this debounces via
+ * `setImmediate`: each `"server options"` cancels and reschedules, and only
+ * the last one in a burst actually triggers the rebuild, once the whole
+ * burst has been applied. A pending rebuild is also cancelled on `"close"` —
+ * no point rebuilding against ISUPPORT for a session that is already gone.
  */
 function buildAndTrack(
   k: string,
@@ -201,7 +214,10 @@ function buildAndTrack(
   const tracker = buildTracker(handle, client, api, seedNicks);
   trackers.set(k, { tracker, irc: handle.irc });
 
-  handle.irc.on("registered", () => {
+  let pendingRebuild: NodeJS.Immediate | null = null;
+
+  const rebuild = () => {
+    pendingRebuild = null;
     const current = trackers.get(k);
     if (!current) return;
 
@@ -219,9 +235,18 @@ function buildAndTrack(
     }
     const rebuilt = buildTracker(fresh, client, api, nicks);
     trackers.set(k, { tracker: rebuilt, irc: fresh.irc });
+  };
+
+  handle.irc.on("server options", () => {
+    if (pendingRebuild) clearImmediate(pendingRebuild);
+    pendingRebuild = setImmediate(rebuild);
   });
 
   handle.irc.on("close", () => {
+    if (pendingRebuild) {
+      clearImmediate(pendingRebuild);
+      pendingRebuild = null;
+    }
     trackers.get(k)?.tracker.suspend();
   });
 
@@ -234,9 +259,21 @@ export function onServerStart(api: PluginApi): void {
   api.Commands.add("notify", {
     allowDisconnected: true,
     input(client: LoungeClient, target: CommandTarget, _cmd: string, args: string[]) {
-      const user = client.name ?? "unknown";
-      const parsed = parseCommand(args);
       const say = (text: string) => client.sendMessage(text, target.chan);
+
+      // PublicClient (what `input` actually receives) has no name of its
+      // own — see userNameOf. Refusing here rather than falling back to a
+      // shared placeholder matters: a plugin that cannot tell users apart
+      // must not write anyone's watch list, or every account on the
+      // instance silently shares one.
+      const user = userNameOf(client);
+      if (!user) {
+        api.Logger.error("notify: refusing /notify — could not determine the user's name");
+        say("Could not identify your account; /notify was not run.");
+        return;
+      }
+
+      const parsed = parseCommand(args);
 
       if (parsed.action === "help") {
         say(parsed.reason + ". Usage: /notify [list | add <nick> | rm <nick>]");
@@ -261,6 +298,7 @@ export function onServerStart(api: PluginApi): void {
         return;
       }
       const tracker = ensureNetworkTracker(user, network, client, api, store);
+      const casemapping = casemappingOf(network.irc);
 
       if (parsed.action === "list") {
         const entries = tracker.list();
@@ -292,7 +330,7 @@ export function onServerStart(api: PluginApi): void {
           return;
         }
         try {
-          store.add(user, network.uuid, parsed.nick);
+          store.add(user, network.uuid, parsed.nick, casemapping);
         } catch (error) {
           api.Logger.error(
             "notify: failed to save watch list for " + user + ": " + String(error),
@@ -309,7 +347,7 @@ export function onServerStart(api: PluginApi): void {
 
       tracker.unwatch(parsed.nick);
       try {
-        store.remove(user, network.uuid, parsed.nick);
+        store.remove(user, network.uuid, parsed.nick, casemapping);
       } catch (error) {
         api.Logger.error(
           "notify: failed to save watch list for " + user + ": " + String(error),

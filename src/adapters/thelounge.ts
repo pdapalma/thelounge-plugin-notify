@@ -25,7 +25,7 @@ type LooseNetwork = {
   getLobby?: () => unknown;
 };
 
-type LooseClient = { client?: { networks?: unknown[] } };
+type LooseClient = { client?: { networks?: unknown[]; name?: unknown } };
 
 /**
  * Normalizes one internal network object into the shape the plugin needs.
@@ -78,4 +78,21 @@ export function networksOf(client: unknown): NetworkHandle[] {
     if (handle) handles.push(handle);
   }
   return handles;
+}
+
+/**
+ * Reads the logged-in user's name off the internal client.
+ *
+ * `PublicClient` — what a command's `input` actually receives — has exactly
+ * two fields, `client` and `packageInfo` (verified against the running
+ * v4.5.2 source), and no `name` of its own; the only `name` on it is
+ * `packageInfo.name`, the plugin's own display name, not the user's. The
+ * real `Client` does have `name` (`server/client.ts`), reached through the
+ * same private `.client` property `networksOf` already uses. Returns null
+ * — never a placeholder string — when it is missing or empty, since a
+ * fabricated name would let two different users collide onto one identity.
+ */
+export function userNameOf(client: unknown): string | null {
+  const name = (client as LooseClient)?.client?.name;
+  return typeof name === "string" && name.length > 0 ? name : null;
 }

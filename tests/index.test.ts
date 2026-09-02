@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeIrc } from "./fakes/irc.js";
@@ -89,13 +89,13 @@ vi.mock("../src/notify/store.js", async (importOriginal) => {
           if (storeOverrides.list) return storeOverrides.list();
           return real.list(user, network);
         },
-        add: (user: string, network: string, nick: string) => {
+        add: (user: string, network: string, nick: string, casemapping: "rfc1459" | "ascii") => {
           if (storeOverrides.add) return storeOverrides.add();
-          return real.add(user, network, nick);
+          return real.add(user, network, nick, casemapping);
         },
-        remove: (user: string, network: string, nick: string) => {
+        remove: (user: string, network: string, nick: string, casemapping: "rfc1459" | "ascii") => {
           if (storeOverrides.remove) return storeOverrides.remove();
-          return real.remove(user, network, nick);
+          return real.remove(user, network, nick, casemapping);
         },
       };
     },
@@ -149,16 +149,21 @@ function fakeNetwork(uuid: string, name: string, lobbyId: number | null, irc: un
   };
 }
 
+/**
+ * The object a plugin command's `input` actually receives: PublicClient has
+ * exactly `client` and `packageInfo` (verified against the running v4.5.2
+ * source) — no `name` of its own. `user`'s name lives on the *internal*
+ * `Client`, reached the same way `networksOf` reaches `.networks`.
+ */
 function fakeClient(user: string, networks: unknown[], extra: Record<string, unknown> = {}) {
   return {
-    name: user,
     // Mirrors PublicClient.sendMessage(text, chan): chan.pushMessage(...).
     // A `chan` that isn't actually a Chan — e.g. the whole {network, chan}
     // target passed by mistake — throws here exactly as it would for real.
     sendMessage: vi.fn((text: string, chan: { pushMessage: (msg: unknown) => void }) => {
       chan.pushMessage({ text });
     }),
-    client: { networks, ...extra },
+    client: { name: user, networks, ...extra },
   };
 }
 
@@ -183,6 +188,50 @@ describe("plugin entry point", () => {
     plugin.onServerStart(api as never);
 
     expect(commands.has("notify")).toBe(true);
+  });
+
+  it("refuses the command when the user's name can't be determined", () => {
+    const { commands, api } = fakeApi(dir);
+    plugin.onServerStart(api as never);
+
+    const network = fakeNetwork("net-noname-1", "Libera", 1, new FakeIrc());
+    // No `name` on the internal client — PublicClient itself never has one.
+    const client = {
+      sendMessage: vi.fn((text: string, chan: { pushMessage: (m: unknown) => void }) =>
+        chan.pushMessage({ text }),
+      ),
+      client: { networks: [network] },
+    };
+
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]);
+
+    expect(client.sendMessage).toHaveBeenCalledTimes(1);
+    expect(api.Logger.error).toHaveBeenCalled();
+    expect(trackerInstances).toHaveLength(0);
+  });
+
+  it("does not collapse different users onto the same watch list file", () => {
+    const { commands, api } = fakeApi(dir);
+    plugin.onServerStart(api as never);
+
+    const networkA = fakeNetwork("net-multiuser-a", "Libera", 1, new FakeIrc());
+    const clientA = fakeClient("arthur", [networkA]);
+    commands.get("notify")!.input(clientA, { network: networkA, chan: fakeChan(1) }, "notify", ["add", "alice"]);
+
+    const networkB = fakeNetwork("net-multiuser-b", "Libera", 1, new FakeIrc());
+    const clientB = fakeClient("bob", [networkB]);
+    commands.get("notify")!.input(clientB, { network: networkB, chan: fakeChan(1) }, "notify", ["add", "carol"]);
+
+    const store = createStore(dir);
+    expect(store.list("arthur", "net-multiuser-a")).toEqual(["alice"]);
+    expect(store.list("bob", "net-multiuser-b")).toEqual(["carol"]);
+
+    // Prove they actually landed in separate files, not one shared file
+    // every account on the instance would otherwise collide onto.
+    const files = readdirSync(dir);
+    expect(files).toContain("arthur.json");
+    expect(files).toContain("bob.json");
+    expect(files).not.toContain("unknown.json");
   });
 
   it("answers with usage when the action is unknown", () => {
@@ -488,7 +537,10 @@ describe("plugin entry point", () => {
     expect(trackerInstances[0].watch).toHaveBeenCalledWith("alice");
 
     delete storeOverrides.add;
-    irc.fire("registered", {});
+    vi.useFakeTimers();
+    irc.fire("server options", {});
+    vi.runAllTimers();
+    vi.useRealTimers();
 
     // The rebuild reseeds from the store, which never actually got "alice".
     expect(trackerInstances).toHaveLength(2);
@@ -513,7 +565,10 @@ describe("plugin entry point", () => {
     expect(trackerInstances[0].unwatch).toHaveBeenCalledWith("alice");
 
     delete storeOverrides.remove;
-    irc.fire("registered", {});
+    vi.useFakeTimers();
+    irc.fire("server options", {});
+    vi.runAllTimers();
+    vi.useRealTimers();
 
     // The rebuild reseeds from the store, which still has "alice" — the
     // failed removal never actually took effect there.
@@ -542,7 +597,7 @@ describe("plugin entry point", () => {
     ).toBe(true);
   });
 
-  it("rebuilds the tracker on every registration, not just the first", () => {
+  it("rebuilds the tracker every time ISUPPORT is (re)parsed, not just the first", () => {
     const { commands, api } = fakeApi(dir);
     plugin.onServerStart(api as never);
 
@@ -553,22 +608,57 @@ describe("plugin entry point", () => {
     commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]);
     expect(trackerInstances).toHaveLength(1);
 
-    // First "registered": ISUPPORT may not have been known at creation time,
-    // so this rebuilds — the old tracker is stopped, a fresh one is built and
+    vi.useFakeTimers();
+
+    // First "server options" (fired once ISUPPORT for the new session has
+    // actually been parsed, unlike "registered" which fires before any of
+    // it arrives): ISUPPORT may not have been known at creation time, so
+    // this rebuilds — the old tracker is stopped, a fresh one is built and
     // reseeded from the store.
-    irc.fire("registered", {});
+    irc.fire("server options", {});
+    vi.runAllTimers();
     expect(trackerInstances[0].stop).toHaveBeenCalledTimes(1);
     expect(trackerInstances).toHaveLength(2);
     expect(trackerInstances[1].watch).toHaveBeenCalledWith("alice");
 
-    // A later "registered" rebuilds again, unconditionally — ISUPPORT can
-    // genuinely change after the first reconnect too (a server upgrade, an
-    // edit to a different host, a round-robin pool), and re-deriving the
+    // A later "server options" rebuilds again, unconditionally — ISUPPORT
+    // can genuinely change after the first reconnect too (a server upgrade,
+    // an edit to a different host, a round-robin pool), and re-deriving the
     // backend only once would leave a later change pinned forever.
-    irc.fire("registered", {});
+    irc.fire("server options", {});
+    vi.runAllTimers();
     expect(trackerInstances[1].stop).toHaveBeenCalledTimes(1);
     expect(trackerInstances).toHaveLength(3);
     expect(trackerInstances[2].watch).toHaveBeenCalledWith("alice");
+
+    vi.useRealTimers();
+  });
+
+  it("debounces a burst of several ISUPPORT lines into a single rebuild", () => {
+    const { commands, api } = fakeApi(dir);
+    plugin.onServerStart(api as never);
+
+    const irc = new FakeIrc();
+    const network = fakeNetwork("net-debounce-1", "Libera", 1, irc);
+    const client = fakeClient("arthur", [network]);
+
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]);
+    expect(trackerInstances).toHaveLength(1);
+
+    vi.useFakeTimers();
+
+    // A server typically sends several 005 lines in one burst; each fires
+    // "server options" again before the previous rebuild had a chance to
+    // run. Only the last one should actually trigger a rebuild.
+    irc.fire("server options", {});
+    irc.fire("server options", {});
+    irc.fire("server options", {});
+    vi.runAllTimers();
+
+    expect(trackerInstances[0].stop).toHaveBeenCalledTimes(1);
+    expect(trackerInstances).toHaveLength(2);
+
+    vi.useRealTimers();
   });
 
   it("rebuilds immediately when a command finds the network's irc object has changed", () => {
