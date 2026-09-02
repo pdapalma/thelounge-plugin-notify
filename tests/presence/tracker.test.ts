@@ -216,6 +216,56 @@ describe("presence tracker", () => {
     expect(tracker.list()).toEqual([]);
   });
 
+  it("delivers an online event when the server reports the nick in a different case", () => {
+    const irc = new FakeIrc({ MONITOR: "100" });
+    const tracker = createTracker(irc);
+    const seen = vi.fn();
+    tracker.on("online", seen);
+
+    tracker.watch("Fulano");
+    irc.fire("users online", { nicks: ["fulano"] });
+
+    expect(seen).toHaveBeenCalledWith({ nick: "Fulano" });
+    // list() reports the spelling the user typed, not the server's.
+    expect(tracker.list()).toEqual([{ nick: "Fulano", online: true }]);
+  });
+
+  it("unwatches a nick added in a different case than it is removed with", () => {
+    const irc = new FakeIrc({ MONITOR: "100" });
+    const tracker = createTracker(irc);
+
+    tracker.watch("Bob");
+    irc.sent.length = 0;
+    tracker.unwatch("bob");
+
+    expect(irc.sent).toEqual(["MONITOR - Bob"]);
+    expect(tracker.list()).toEqual([]);
+  });
+
+  it("treats an rfc1459 pair (nick[x] vs nick{x}) as the same nick by default", () => {
+    const irc = new FakeIrc({ MONITOR: "100" });
+    const tracker = createTracker(irc);
+    const seen = vi.fn();
+    tracker.on("online", seen);
+
+    tracker.watch("nick[x]");
+    irc.fire("users online", { nicks: ["nick{x}"] });
+
+    expect(seen).toHaveBeenCalledWith({ nick: "nick[x]" });
+  });
+
+  it("does not fold an rfc1459 pair when the server advertises ascii casemapping", () => {
+    const irc = new FakeIrc({ MONITOR: "100", CASEMAPPING: "ascii" });
+    const tracker = createTracker(irc);
+    const seen = vi.fn();
+    tracker.on("online", seen);
+
+    tracker.watch("nick[x]");
+    irc.fire("users online", { nicks: ["nick{x}"] });
+
+    expect(seen).not.toHaveBeenCalled();
+  });
+
   it("stop() releases the backend's listeners on the client", () => {
     const irc = new FakeIrc({ MONITOR: "100" });
     const tracker = createTracker(irc);

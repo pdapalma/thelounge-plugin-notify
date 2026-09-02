@@ -1,7 +1,7 @@
+import { casemappingOf, foldNick } from "../casefold.js";
 import { Emitter } from "../emitter.js";
+import { nicksOf } from "../nicklist.js";
 import type { IrcClient, PresenceBackend } from "../types.js";
-
-type NickList = { nicks?: unknown };
 
 /**
  * ISON polling backend — the floor of the cascade.
@@ -13,43 +13,49 @@ type NickList = { nicks?: unknown };
  *
  * State is only kept for nicks we asked about: a reply may legitimately carry
  * names we no longer watch, and acting on those would leak events.
+ *
+ * `watched`/`online` are keyed by an rfc1459/ascii-folded comparison key, not
+ * the nick as given: a server can answer ISON with a nick in different case
+ * than we asked for it in (`fulano` vs `Fulano`), and matching that against
+ * an unfolded set would silently drop the reply. `watched` maps the folded
+ * key back to whatever spelling `add()` was called with, so events keep
+ * reporting a stable spelling rather than whatever the server happened to
+ * echo back.
  */
 export function createIsonBackend(
   irc: IrcClient,
   intervalMs = 30000,
 ): PresenceBackend {
+  const casemapping = casemappingOf(irc);
+  const fold = (nick: string) => foldNick(nick, casemapping);
+
   const emitter = new Emitter();
-  const watched = new Set<string>();
+  const watched = new Map<string, string>();
   const online = new Set<string>();
   let timer: ReturnType<typeof setInterval> | null = null;
   let running = false;
 
   const onReply = (data: unknown) => {
     if (!running) return;
-    const raw = (data as NickList)?.nicks;
-    const present = new Set(
-      (Array.isArray(raw) ? raw : [])
-        .filter((n): n is string => typeof n === "string")
-        .filter((n) => watched.has(n)),
-    );
+    const present = new Set(nicksOf(data).map(fold).filter((key) => watched.has(key)));
 
-    for (const nick of present) {
-      if (!online.has(nick)) {
-        online.add(nick);
-        emitter.emit("online", { nick });
+    for (const key of present) {
+      if (!online.has(key)) {
+        online.add(key);
+        emitter.emit("online", { nick: watched.get(key)! });
       }
     }
-    for (const nick of [...online]) {
-      if (!present.has(nick)) {
-        online.delete(nick);
-        emitter.emit("offline", { nick });
+    for (const key of [...online]) {
+      if (!present.has(key)) {
+        online.delete(key);
+        emitter.emit("offline", { nick: watched.get(key)! });
       }
     }
   };
 
   const sweep = () => {
     if (watched.size === 0) return;
-    irc.raw(`ISON ${[...watched].join(" ")}`);
+    irc.raw(`ISON ${[...watched.values()].join(" ")}`);
   };
 
   return {
@@ -57,15 +63,16 @@ export function createIsonBackend(
     limit: null,
 
     add(nicks) {
-      for (const nick of nicks) watched.add(nick);
+      for (const nick of nicks) watched.set(fold(nick), nick);
     },
 
     remove(nicks) {
       for (const nick of nicks) {
-        watched.delete(nick);
+        const key = fold(nick);
+        watched.delete(key);
         // Drop the remembered state too, so re-adding reports afresh instead
         // of staying silent because we still think they are online.
-        online.delete(nick);
+        online.delete(key);
       }
     },
 

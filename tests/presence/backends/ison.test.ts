@@ -92,6 +92,50 @@ describe("ison backend", () => {
     expect(online).toHaveBeenCalledWith({ nick: "alice" });
   });
 
+  it("matches a reply nick in a different case against what was watched (rfc1459 default)", () => {
+    const irc = new FakeIrc();
+    const backend = createIsonBackend(irc, 30000);
+    const online = vi.fn();
+    backend.on("online", online);
+    backend.add(["Fulano"]);
+    backend.start();
+
+    vi.advanceTimersByTime(30000);
+    irc.fire("users online", { nicks: ["fulano"] });
+
+    // Reported using the spelling watch() was called with, not the server's.
+    expect(online).toHaveBeenCalledWith({ nick: "Fulano" });
+  });
+
+  it("treats an rfc1459 pair as the same nick by default", () => {
+    const irc = new FakeIrc();
+    const backend = createIsonBackend(irc, 30000);
+    const online = vi.fn();
+    backend.on("online", online);
+    backend.add(["nick[x]"]);
+    backend.start();
+
+    vi.advanceTimersByTime(30000);
+    // `[` folds to `{` under rfc1459 — this is the server's canonical case.
+    irc.fire("users online", { nicks: ["nick{x}"] });
+
+    expect(online).toHaveBeenCalledWith({ nick: "nick[x]" });
+  });
+
+  it("treats an rfc1459 pair as distinct nicks when the server advertises ascii casemapping", () => {
+    const irc = new FakeIrc({ CASEMAPPING: "ascii" });
+    const backend = createIsonBackend(irc, 30000);
+    const online = vi.fn();
+    backend.on("online", online);
+    backend.add(["nick[x]"]);
+    backend.start();
+
+    vi.advanceTimersByTime(30000);
+    irc.fire("users online", { nicks: ["nick{x}"] });
+
+    expect(online).not.toHaveBeenCalled();
+  });
+
   it("forgets state for nicks that are removed", () => {
     const irc = new FakeIrc();
     const backend = createIsonBackend(irc, 30000);

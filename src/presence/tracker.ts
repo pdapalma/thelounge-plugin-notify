@@ -1,6 +1,7 @@
 import { createIsonBackend } from "./backends/ison.js";
 import { createMonitorBackend } from "./backends/monitor.js";
 import { createWatchBackend } from "./backends/watch.js";
+import { casemappingOf, foldNick } from "./casefold.js";
 import { Emitter } from "./emitter.js";
 import { selectBackendName } from "./select.js";
 import type {
@@ -50,6 +51,13 @@ export interface TrackerOptions {
  * a transition that settles *inside* the window still gets reported once the
  * window closes, rather than being lost because nothing further happened to
  * trigger a recheck.
+ *
+ * Every internal Map here is keyed by an rfc1459/ascii-folded comparison key,
+ * not the nick as the caller wrote it: IRC nick comparison is case-insensitive
+ * on the wire (`/notify add Fulano`, server reports `fulano`), and a server's
+ * own canonical case need not match what the user typed. `watched` maps that
+ * folded key back to the original spelling, which is what `list()` and every
+ * emitted event report — folding is for matching only, never for display.
  */
 export function createTracker(
   irc: IrcClient,
@@ -58,9 +66,12 @@ export function createTracker(
   const now = options.now ?? (() => Date.now());
   const flapWindowMs = options.flapWindowMs ?? 60000;
   const name = selectBackendName(irc);
+  const casemapping = casemappingOf(irc);
+  const fold = (nick: string) => foldNick(nick, casemapping);
 
   const emitter = new Emitter();
-  const watched = new Set<string>();
+  // Folded key -> the spelling the caller actually watched.
+  const watched = new Map<string, string>();
   // What we currently believe the state to be, from the backend's raw events.
   const state = new Map<string, boolean>();
   // The last state we actually told the user about, and when.
@@ -71,11 +82,11 @@ export function createTracker(
   const flapTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let stopped = false;
 
-  function clearFlapTimer(nick: string): void {
-    const timer = flapTimers.get(nick);
+  function clearFlapTimer(key: string): void {
+    const timer = flapTimers.get(key);
     if (timer !== undefined) {
       clearTimeout(timer);
-      flapTimers.delete(nick);
+      flapTimers.delete(key);
     }
   }
 
@@ -84,71 +95,78 @@ export function createTracker(
     flapTimers.clear();
   }
 
-  function announce(nick: string, isOnline: boolean): void {
-    announced.set(nick, isOnline);
-    lastReported.set(nick, now());
-    emitter.emit(isOnline ? "online" : "offline", { nick });
+  function announce(key: string, isOnline: boolean): void {
+    announced.set(key, isOnline);
+    lastReported.set(key, now());
+    emitter.emit(isOnline ? "online" : "offline", { nick: watched.get(key) ?? key });
   }
 
   /**
    * Drops every trace of a nick from the tracker's own bookkeeping. Shared by
-   * unwatch() and the WATCH "list full" callback below: a nick the server
-   * refused was never actually subscribed, so it must not keep occupying a
-   * slot in the limit check or lingering in list() either. Returns whether
-   * the nick was tracked at all, the same way Set.delete does — the caller
-   * decides what (if anything) to do on the wire.
+   * unwatch() and the "list full" callbacks below: a nick the server refused
+   * was never actually subscribed, so it must not keep occupying a slot in
+   * the limit check or lingering in list() either. Returns the spelling that
+   * was being watched, or undefined if the nick was not tracked at all — the
+   * caller decides what (if anything) to do on the wire with that spelling.
    */
-  function forget(nick: string): boolean {
-    if (!watched.delete(nick)) return false;
-    state.delete(nick);
-    announced.delete(nick);
-    lastReported.delete(nick);
-    clearFlapTimer(nick);
-    return true;
+  function forget(nick: string): string | undefined {
+    const key = fold(nick);
+    const display = watched.get(key);
+    if (display === undefined) return undefined;
+    watched.delete(key);
+    state.delete(key);
+    announced.delete(key);
+    lastReported.delete(key);
+    clearFlapTimer(key);
+    return display;
   }
 
   const backend =
     name === "monitor"
-      ? createMonitorBackend(irc)
+      ? createMonitorBackend(irc, (nick) => {
+          const display = forget(nick) ?? nick;
+          options.onLimitReached?.(display);
+        })
       : name === "watch"
         ? createWatchBackend(irc, (nick) => {
             // The server never actually subscribed this nick — forget it
             // locally too, or it keeps consuming a slot in watch()'s limit
             // check forever while contributing nothing.
-            forget(nick);
-            options.onLimitReached?.(nick);
+            const display = forget(nick) ?? nick;
+            options.onLimitReached?.(display);
           })
         : createIsonBackend(irc, options.pollIntervalMs ?? 30000);
 
   const handle = (event: PresenceEventName) => ({ nick }: PresenceEvent) => {
-    if (!watched.has(nick)) return;
+    const key = fold(nick);
+    if (!watched.has(key)) return;
 
     const isOnline = event === "online";
-    if (state.get(nick) === isOnline) return;
-    state.set(nick, isOnline);
+    if (state.get(key) === isOnline) return;
+    state.set(key, isOnline);
 
-    const previous = lastReported.get(nick);
+    const previous = lastReported.get(key);
     if (previous !== undefined && now() - previous < flapWindowMs) {
       // Inside the flap window: recorded, but the user is not told yet. Arm
       // a trailing recheck for when the window closes, so a transition that
       // settles here — and nothing further happens to trigger a recheck —
       // still gets reported instead of being silently lost.
-      if (!flapTimers.has(nick)) {
+      if (!flapTimers.has(key)) {
         const remaining = previous + flapWindowMs - now();
         const timer = setTimeout(() => {
-          flapTimers.delete(nick);
-          const current = state.get(nick);
-          if (current !== undefined && current !== announced.get(nick)) {
-            announce(nick, current);
+          flapTimers.delete(key);
+          const current = state.get(key);
+          if (current !== undefined && current !== announced.get(key)) {
+            announce(key, current);
           }
         }, remaining);
-        flapTimers.set(nick, timer);
+        flapTimers.set(key, timer);
       }
       return;
     }
 
-    clearFlapTimer(nick);
-    announce(nick, isOnline);
+    clearFlapTimer(key);
+    announce(key, isOnline);
   };
 
   backend.on("online", handle("online"));
@@ -163,24 +181,26 @@ export function createTracker(
       // caller {ok: true} here would be a false success — the exact thing
       // stop() being terminal was supposed to prevent.
       if (stopped) return { ok: false, reason: "stopped" };
-      if (watched.has(nick)) return { ok: true };
+      const key = fold(nick);
+      if (watched.has(key)) return { ok: true };
       if (backend.limit !== null && watched.size >= backend.limit) {
         return { ok: false, reason: "limit", limit: backend.limit };
       }
-      watched.add(nick);
+      watched.set(key, nick);
       backend.add([nick]);
       return { ok: true };
     },
 
     unwatch(nick) {
-      if (!forget(nick)) return;
-      backend.remove([nick]);
+      const display = forget(nick);
+      if (display === undefined) return;
+      backend.remove([display]);
     },
 
     list() {
-      return [...watched].map((nick) => ({
-        nick,
-        online: state.get(nick) === true,
+      return [...watched.entries()].map(([key, display]) => ({
+        nick: display,
+        online: state.get(key) === true,
       }));
     },
 
@@ -203,7 +223,7 @@ export function createTracker(
       clearAllFlapTimers();
       backend.stop();
       backend.start();
-      if (watched.size > 0) backend.add([...watched]);
+      if (watched.size > 0) backend.add([...watched.values()]);
     },
 
     suspend() {

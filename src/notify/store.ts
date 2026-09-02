@@ -1,10 +1,11 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { foldNick, type Casemapping } from "../presence/casefold.js";
 
 export interface WatchStore {
   list(user: string, network: string): string[];
-  add(user: string, network: string, nick: string): void;
-  remove(user: string, network: string, nick: string): void;
+  add(user: string, network: string, nick: string, casemapping: Casemapping): void;
+  remove(user: string, network: string, nick: string, casemapping: Casemapping): void;
 }
 
 /** On disk: { "<network uuid>": ["nick", ...] } */
@@ -25,6 +26,12 @@ function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
  * propagates instead: a healthy file that is merely unreadable right now must
  * never be treated as empty, since the next write would silently overwrite it
  * with a fresh, near-empty one.
+ *
+ * `add`/`remove` take a `casemapping` because dedup has to use the same fold
+ * `presence/` uses for matching: without it, `/notify add Bob` followed by
+ * `/notify add bob` would persist both spellings as if they were different
+ * people, and a later rebuild would reseed both — burning two slots against
+ * the server's limit for one nick.
  */
 export function createStore(dir: string): WatchStore {
   mkdirSync(dir, { recursive: true });
@@ -63,20 +70,24 @@ export function createStore(dir: string): WatchStore {
       return Array.isArray(nicks) ? nicks : [];
     },
 
-    add(user, network, nick) {
+    add(user, network, nick, casemapping) {
       const data = read(user);
       const nicks = Array.isArray(data[network]) ? data[network] : [];
-      if (!nicks.includes(nick)) {
+      const key = foldNick(nick, casemapping);
+      const exists = nicks.some((n) => foldNick(n, casemapping) === key);
+      if (!exists) {
         data[network] = [...nicks, nick];
         write(user, data);
       }
     },
 
-    remove(user, network, nick) {
+    remove(user, network, nick, casemapping) {
       const data = read(user);
       const nicks = Array.isArray(data[network]) ? data[network] : [];
-      if (nicks.includes(nick)) {
-        data[network] = nicks.filter((n) => n !== nick);
+      const key = foldNick(nick, casemapping);
+      const filtered = nicks.filter((n) => foldNick(n, casemapping) !== key);
+      if (filtered.length !== nicks.length) {
+        data[network] = filtered;
         write(user, data);
       }
     },
