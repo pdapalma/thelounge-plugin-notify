@@ -220,6 +220,18 @@ describe("plugin entry point", () => {
     expect(brasircTracker?.watch).toHaveBeenCalledWith("alice");
   });
 
+  it("tells the user there is no network to watch on when the network can't be resolved", () => {
+    const { commands, api } = fakeApi(dir);
+    plugin.onServerStart(api as never);
+
+    const client = fakeClient("arthur", []);
+
+    commands.get("notify")!.input(client, { network: undefined, chan: fakeChan(1) }, "notify", ["add", "alice"]);
+
+    expect(String(client.sendMessage.mock.calls.at(-1)![0])).toContain("No network here to watch on.");
+    expect(trackerInstances).toHaveLength(0);
+  });
+
   it("seeds a tracker for every network of the client from a single command, restoring watches after a restart", () => {
     const { commands, api } = fakeApi(dir);
     plugin.onServerStart(api as never);
@@ -480,7 +492,7 @@ describe("plugin entry point", () => {
     ).toBe(true);
   });
 
-  it("rebuilds the tracker once on the first registration, then only resubscribes on later ones", () => {
+  it("rebuilds the tracker on every registration, not just the first", () => {
     const { commands, api } = fakeApi(dir);
     plugin.onServerStart(api as never);
 
@@ -490,21 +502,23 @@ describe("plugin entry point", () => {
 
     commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]);
     expect(trackerInstances).toHaveLength(1);
-    const first = trackerInstances[0];
 
     // First "registered": ISUPPORT may not have been known at creation time,
     // so this rebuilds — the old tracker is stopped, a fresh one is built and
-    // reseeded with whatever was being watched.
+    // reseeded from the store.
     irc.fire("registered", {});
-    expect(first.stop).toHaveBeenCalledTimes(1);
+    expect(trackerInstances[0].stop).toHaveBeenCalledTimes(1);
     expect(trackerInstances).toHaveLength(2);
-    const second = trackerInstances[1];
-    expect(second.watch).toHaveBeenCalledWith("alice");
+    expect(trackerInstances[1].watch).toHaveBeenCalledWith("alice");
 
-    // A later "registered" (an ordinary reconnect) only resubscribes.
+    // A later "registered" rebuilds again, unconditionally — ISUPPORT can
+    // genuinely change after the first reconnect too (a server upgrade, an
+    // edit to a different host, a round-robin pool), and re-deriving the
+    // backend only once would leave a later change pinned forever.
     irc.fire("registered", {});
-    expect(trackerInstances).toHaveLength(2);
-    expect(second.resubscribe).toHaveBeenCalledTimes(1);
+    expect(trackerInstances[1].stop).toHaveBeenCalledTimes(1);
+    expect(trackerInstances).toHaveLength(3);
+    expect(trackerInstances[2].watch).toHaveBeenCalledWith("alice");
   });
 
   it("rebuilds immediately when a command finds the network's irc object has changed", () => {

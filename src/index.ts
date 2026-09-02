@@ -36,11 +36,6 @@ type TrackerEntry = {
   /** The irc object this tracker was built against, so a later command can
    * detect that it changed underneath us (see ensureNetworkTracker). */
   irc: NetworkHandle["irc"];
-  /**
-   * Whether a "registered" event has already triggered one rebuild since
-   * this entry was created. See ensureNetworkTracker for why this matters.
-   */
-  rebuiltOnce: boolean;
 };
 
 /**
@@ -121,15 +116,20 @@ function buildTracker(
  * reconnect, which for a stable connection may be days away, silently
  * leaving the user unwatched in the meantime. Instead this builds
  * immediately with whatever backend `createTracker` currently selects, and
- * self-corrects at most once: the first "registered" seen after creation
- * triggers a full rebuild (recreating the tracker so backend selection is
- * re-derived from ISUPPORT, which may not have been known yet at creation
- * time — e.g. a command racing a reconnect). Every "registered" after that
- * first one is an ordinary reconnect and only needs `resubscribe()`. A
- * rebuild always reseeds from the store rather than the old tracker's
- * `list()`: the store is the single source of truth, using it unifies this
- * path with the ordinary restore path, and it avoids depending on the state
- * of a tracker that is about to be stopped.
+ * rebuilds unconditionally on every "registered" after that — not just the
+ * first. Backend selection may have been premature at creation time (e.g. a
+ * command racing a reconnect), and ISUPPORT can genuinely change *after* an
+ * earlier reconnect too (a server upgrade, a `Network.edit()` to a
+ * different host, a round-robin DNS pool landing on a differently-capable
+ * server): re-deriving it only once would leave that later change pinned
+ * forever. `resubscribe()` already clears `state`/`announced`/`lastReported`
+ * on every reconnect (src/presence/tracker.ts), so a full rebuild is
+ * behaviorally equivalent to it plus a re-selected backend — one extra
+ * allocation per reconnect, correct for every ordering. A rebuild always
+ * reseeds from the store rather than the old tracker's `list()`: the store
+ * is the single source of truth, using it unifies this path with the
+ * ordinary restore path, and it avoids depending on the state of a tracker
+ * that is about to be stopped.
  *
  * I found no code path in this Lounge version that replaces a network's
  * `irc` object after creation (`createIrcFramework`, which does `this.irc =
@@ -191,16 +191,11 @@ function buildAndTrack(
   }
 
   const tracker = buildTracker(handle, client, api, seedNicks);
-  trackers.set(k, { tracker, irc: handle.irc, rebuiltOnce: false });
+  trackers.set(k, { tracker, irc: handle.irc });
 
   handle.irc.on("registered", () => {
     const current = trackers.get(k);
     if (!current) return;
-
-    if (current.rebuiltOnce) {
-      current.tracker.resubscribe();
-      return;
-    }
 
     const fresh = handle.refresh();
     if (!fresh) return;
@@ -215,7 +210,7 @@ function buildAndTrack(
       );
     }
     const rebuilt = buildTracker(fresh, client, api, nicks);
-    trackers.set(k, { tracker: rebuilt, irc: fresh.irc, rebuiltOnce: true });
+    trackers.set(k, { tracker: rebuilt, irc: fresh.irc });
   });
 
   handle.irc.on("close", () => {
