@@ -113,7 +113,7 @@ Selected once per connection, from ISUPPORT:
 
 1. `supports('MONITOR')` → MonitorBackend (server push, 730/731)
 2. `supports('WATCH')` → WatchBackend (server push, 600/601)
-3. otherwise → IsonPollingBackend (interval + diff)
+3. otherwise → IsonPollingBackend (`ISON` every 30s, diffed against last state)
 
 Notes that shape the code:
 
@@ -153,8 +153,9 @@ Two outputs, mirroring what the core does for PMs:
 
 - A message in the network lobby, always. Gives history and works with no push
   configured.
-- A push notification via `webPush`, honouring `onlyToOffline` by default, with
-  an option to always send.
+- A push notification via `webPush` with `onlyToOffline: true`, matching what
+  the core does for private messages: no push while a browser is attached,
+  because the lobby message is already visible there.
 
 ## Error handling and edges
 
@@ -162,8 +163,8 @@ Two outputs, mirroring what the core does for PMs:
   live in the session, not on the server's disk. Without this the plugin goes
   permanently silent after the first disconnect.
 - **Limit exceeded** refuses with the network's ceiling in the message.
-- **Flapping** applies a minimum interval between alerts for the same nick, so
-  one unstable connection cannot machine-gun the user's phone.
+- **Flapping** suppresses repeat alerts for the same nick within 60s, so one
+  unstable connection cannot machine-gun the user's phone.
 - **Disconnected network** suspends the tracker instead of writing to a dead
   socket or accumulating timers.
 
@@ -194,3 +195,6 @@ Stack: TypeScript with Vitest, compiled to CommonJS because The Lounge's
   add components.
 - Publishing `presence/` as a separate package. The boundary is designed for it;
   the split is not part of this work.
+- Making `onlyToOffline` configurable. The core's behaviour is the default and
+  there is no evidence yet that anyone wants the other one; adding the setting
+  later costs one line, guessing its shape now costs a command surface.
