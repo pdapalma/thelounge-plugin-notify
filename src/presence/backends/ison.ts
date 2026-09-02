@@ -83,6 +83,12 @@ export function createIsonBackend(
         clearInterval(timer);
         timer = null;
       }
+      // A stopped backend remembers nothing. Without this, a reconnect that
+      // finds a nick still online sees no *change* from this set's point of
+      // view and stays silent — the tracker's own state was reset by the
+      // reconnect, but this one wasn't, and the two disagreeing is exactly
+      // what caused the notification to never fire.
+      online.clear();
     },
 
     on(event, listener) {

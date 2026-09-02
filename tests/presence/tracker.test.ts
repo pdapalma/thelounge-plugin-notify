@@ -66,19 +66,42 @@ describe("presence tracker", () => {
     expect(online).toHaveBeenCalledTimes(1);
   });
 
-  it("reports again once the window has passed", () => {
+  // NOTE (fix round 1, Important 1): this test's assertion changed from the
+  // original brief. The original expected `online` to fire twice for
+  // online -> offline -> (61s later) -> online, on the theory that 61s is
+  // "long enough" for the second online to count as fresh. But the offline
+  // in the middle was, under the pre-fix code, silently dropped — the trailing
+  // recheck now correctly reports it once its window closes (since alice really
+  // was offline for that whole 60s), which anchors a *new* window starting at
+  // that report. The online 1s later is then correctly suppressed as a flap
+  // against that fresh offline report, and is itself only reported once *its*
+  // window closes — which, since she stays online, happens via a second
+  // trailing recheck. Three genuine settled states (online, offline, online)
+  // now correctly produce three notifications instead of two, with no state
+  // ever silently lost in between. Keeping the old 2-call assertion here
+  // would re-encode the very bug Important 1 fixed. See task-7-report.md fix
+  // round 1 for the full trace (verified against Date.now() logging).
+  it("reports the settled state once its window has passed, even through an intermediate flap", () => {
     const irc = new FakeIrc({ MONITOR: "100" });
     const tracker = createTracker(irc, { flapWindowMs: 60000 });
     const online = vi.fn();
+    const offline = vi.fn();
     tracker.on("online", online);
+    tracker.on("offline", offline);
     tracker.watch("alice");
 
-    irc.fire("users online", { nicks: ["alice"] });
-    irc.fire("users offline", { nicks: ["alice"] });
-    vi.advanceTimersByTime(61000);
-    irc.fire("users online", { nicks: ["alice"] });
+    irc.fire("users online", { nicks: ["alice"] }); // t=0, announced online (online call #1)
+    irc.fire("users offline", { nicks: ["alice"] }); // t=0, suppressed — she settles offline
+    vi.advanceTimersByTime(60000); // window closes with her still offline: reported
+
+    expect(offline).toHaveBeenCalledTimes(1);
+    expect(online).toHaveBeenCalledTimes(1);
+
+    irc.fire("users online", { nicks: ["alice"] }); // t=60000, right after that report: suppressed again
+    vi.advanceTimersByTime(60000); // she stays online long enough for this window to close too
 
     expect(online).toHaveBeenCalledTimes(2);
+    expect(offline).toHaveBeenCalledTimes(1);
   });
 
   it("ignores events for nicks nobody watches", () => {
@@ -192,5 +215,157 @@ describe("presence tracker", () => {
 
     expect(irc.listenerCount("users online")).toBe(0);
     expect(irc.listenerCount("users offline")).toBe(0);
+  });
+
+  // --- Fix round 1: Critical 1 — ISON's own dedup set must not survive a reconnect ---
+
+  it("re-learns state after a reconnect on ison, so an online nick is not shown offline forever", () => {
+    const irc = new FakeIrc({});
+    const tracker = createTracker(irc, { pollIntervalMs: 30000 });
+    const online = vi.fn();
+    tracker.on("online", online);
+    tracker.watch("alice");
+
+    vi.advanceTimersByTime(30000);
+    irc.fire("users online", { nicks: ["alice"] });
+    expect(online).toHaveBeenCalledTimes(1);
+    expect(tracker.list()).toEqual([{ nick: "alice", online: true }]);
+
+    tracker.suspend();
+    tracker.resubscribe();
+
+    vi.advanceTimersByTime(30000);
+    irc.fire("users online", { nicks: ["alice"] });
+
+    expect(online).toHaveBeenCalledTimes(2);
+    expect(tracker.list()).toEqual([{ nick: "alice", online: true }]);
+  });
+
+  it("resubscribe() is correct on ison even without a preceding suspend()", () => {
+    const irc = new FakeIrc({});
+    const tracker = createTracker(irc, { pollIntervalMs: 30000 });
+    const online = vi.fn();
+    tracker.on("online", online);
+    tracker.watch("alice");
+
+    vi.advanceTimersByTime(30000);
+    irc.fire("users online", { nicks: ["alice"] });
+    expect(online).toHaveBeenCalledTimes(1);
+
+    tracker.resubscribe();
+    tracker.resubscribe();
+
+    vi.advanceTimersByTime(30000);
+    irc.fire("users online", { nicks: ["alice"] });
+
+    expect(online).toHaveBeenCalledTimes(2);
+    expect(tracker.list()).toEqual([{ nick: "alice", online: true }]);
+  });
+
+  // --- Fix round 1: Important 1 — a settled state must not be lost forever inside the flap window ---
+
+  it("emits once when a suppressed transition has settled by the time the window expires", () => {
+    const irc = new FakeIrc({ MONITOR: "100" });
+    const tracker = createTracker(irc, { flapWindowMs: 60000 });
+    const offline = vi.fn();
+    tracker.on("offline", offline);
+    tracker.watch("alice");
+
+    irc.fire("users online", { nicks: ["alice"] }); // t=0, announced online
+    irc.fire("users offline", { nicks: ["alice"] }); // t=0, suppressed; alice never comes back
+    vi.advanceTimersByTime(60000);
+
+    expect(offline).toHaveBeenCalledTimes(1);
+    expect(offline).toHaveBeenCalledWith({ nick: "alice" });
+  });
+
+  it("emits nothing when a suppressed transition reverts before the window expires", () => {
+    const irc = new FakeIrc({ MONITOR: "100" });
+    const tracker = createTracker(irc, { flapWindowMs: 60000 });
+    const online = vi.fn();
+    const offline = vi.fn();
+    tracker.on("online", online);
+    tracker.on("offline", offline);
+    tracker.watch("alice");
+
+    irc.fire("users online", { nicks: ["alice"] }); // t=0, announced online
+    irc.fire("users offline", { nicks: ["alice"] }); // t=0, suppressed
+    vi.advanceTimersByTime(10000);
+    irc.fire("users online", { nicks: ["alice"] }); // t=10000, still within window, suppressed
+    vi.advanceTimersByTime(50000); // t=60000, trailing timer fires: back to the announced state
+
+    expect(online).toHaveBeenCalledTimes(1);
+    expect(offline).not.toHaveBeenCalled();
+  });
+
+  it("does not leave a pending flap timer after unwatch", () => {
+    const irc = new FakeIrc({ MONITOR: "100" });
+    const tracker = createTracker(irc, { flapWindowMs: 60000 });
+    tracker.watch("alice");
+
+    irc.fire("users online", { nicks: ["alice"] });
+    irc.fire("users offline", { nicks: ["alice"] }); // suppressed, arms a trailing timer
+    expect(vi.getTimerCount()).toBe(1);
+
+    tracker.unwatch("alice");
+
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not leave a pending flap timer after suspend", () => {
+    const irc = new FakeIrc({ MONITOR: "100" });
+    const tracker = createTracker(irc, { flapWindowMs: 60000 });
+    tracker.watch("alice");
+
+    irc.fire("users online", { nicks: ["alice"] });
+    irc.fire("users offline", { nicks: ["alice"] });
+    expect(vi.getTimerCount()).toBe(1);
+
+    tracker.suspend();
+
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not leave a pending flap timer after stop", () => {
+    const irc = new FakeIrc({ MONITOR: "100" });
+    const tracker = createTracker(irc, { flapWindowMs: 60000 });
+    tracker.watch("alice");
+
+    irc.fire("users online", { nicks: ["alice"] });
+    irc.fire("users offline", { nicks: ["alice"] });
+    expect(vi.getTimerCount()).toBe(1);
+
+    tracker.stop();
+
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  // --- Fix round 1: Important 2 — stop() must be terminal; suspend() must stay reversible ---
+
+  it("stop() then resubscribe() registers nothing on the client", () => {
+    const irc = new FakeIrc({ MONITOR: "100" });
+    const tracker = createTracker(irc, { pollIntervalMs: 30000 });
+    tracker.watch("alice");
+    tracker.stop();
+    irc.sent.length = 0;
+
+    tracker.resubscribe();
+    vi.advanceTimersByTime(120000);
+
+    expect(irc.listenerCount("users online")).toBe(0);
+    expect(irc.listenerCount("users offline")).toBe(0);
+    expect(irc.sent.length).toBe(0);
+  });
+
+  it("watch() after stop() is a harmless no-op", () => {
+    const irc = new FakeIrc({ MONITOR: "100" });
+    const tracker = createTracker(irc);
+    tracker.stop();
+
+    const result = tracker.watch("alice");
+
+    expect(result).toEqual({ ok: true });
+    expect(irc.sent).toEqual([]);
+    expect(tracker.list()).toEqual([]);
   });
 });
