@@ -12,7 +12,8 @@ import type {
 
 export type WatchResult =
   | { ok: true }
-  | { ok: false; reason: "limit"; limit: number };
+  | { ok: false; reason: "limit"; limit: number }
+  | { ok: false; reason: "stopped" };
 
 export interface PresenceTracker {
   readonly backend: BackendName;
@@ -158,9 +159,10 @@ export function createTracker(
     backend: name,
 
     watch(nick) {
-      // A stopped tracker is inert: there is nothing left to subscribe
-      // through, so this is a harmless no-op rather than an error.
-      if (stopped) return { ok: true };
+      // A stopped tracker adds nothing and sends nothing, so telling the
+      // caller {ok: true} here would be a false success — the exact thing
+      // stop() being terminal was supposed to prevent.
+      if (stopped) return { ok: false, reason: "stopped" };
       if (watched.has(nick)) return { ok: true };
       if (backend.limit !== null && watched.size >= backend.limit) {
         return { ok: false, reason: "limit", limit: backend.limit };

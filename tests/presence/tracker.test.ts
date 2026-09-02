@@ -367,14 +367,16 @@ describe("presence tracker", () => {
     expect(irc.sent.length).toBe(0);
   });
 
-  it("watch() after stop() is a harmless no-op", () => {
+  it("watch() after stop() is refused, not silently accepted", () => {
+    // {ok: true} here would be a false success -- nothing is added and
+    // nothing is sent, so the caller must be told the watch did not happen.
     const irc = new FakeIrc({ MONITOR: "100" });
     const tracker = createTracker(irc);
     tracker.stop();
 
     const result = tracker.watch("alice");
 
-    expect(result).toEqual({ ok: true });
+    expect(result).toEqual({ ok: false, reason: "stopped" });
     expect(irc.sent).toEqual([]);
     expect(tracker.list()).toEqual([]);
   });
