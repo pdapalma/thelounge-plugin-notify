@@ -28,6 +28,11 @@ export class FakeIrc implements IrcClient {
     this.listeners.set(event, list.filter((l) => l !== listener));
   }
 
+  /** How many listeners are currently registered for an event. */
+  listenerCount(event: string): number {
+    return (this.listeners.get(event) ?? []).length;
+  }
+
   network = {
     supports: (name: string): string | boolean | undefined => this.supported[name],
   };

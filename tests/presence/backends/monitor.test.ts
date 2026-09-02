@@ -53,6 +53,24 @@ describe("monitor backend", () => {
     expect(seen).toHaveBeenCalledWith({ nick: "carol" });
   });
 
+  it("registers its listeners on start and removes them on stop", () => {
+    const irc = new FakeIrc({ MONITOR: "100" });
+    const backend = createMonitorBackend(irc);
+
+    expect(irc.listenerCount("users online")).toBe(0);
+    expect(irc.listenerCount("users offline")).toBe(0);
+
+    backend.start();
+
+    expect(irc.listenerCount("users online")).toBe(1);
+    expect(irc.listenerCount("users offline")).toBe(1);
+
+    backend.stop();
+
+    expect(irc.listenerCount("users online")).toBe(0);
+    expect(irc.listenerCount("users offline")).toBe(0);
+  });
+
   it("goes quiet after stop", () => {
     const irc = new FakeIrc({ MONITOR: "100" });
     const backend = createMonitorBackend(irc);
