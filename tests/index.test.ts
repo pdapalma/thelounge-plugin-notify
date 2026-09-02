@@ -5,22 +5,22 @@ import { join } from "node:path";
 import { FakeIrc } from "./fakes/irc.js";
 
 // The tracker is mocked so index.ts's own wiring (routing, uuid keying,
-// WatchResult handling, resubscribe/suspend on network events) can be
-// exercised without going through a real backend or IRC numerics — those are
-// already covered by tests/presence/tracker.test.ts. Each fake tracker
-// records its options and lets a test fire "online"/"offline" the same way
-// the real one would emit them, and lets a test script exactly what watch()
-// returns next.
+// WatchResult handling, resubscribe/rebuild-on-registered, notification
+// destination) can be exercised without going through a real backend or IRC
+// numerics — those are already covered by tests/presence/tracker.test.ts.
+// Each fake tracker records its options, exposes the irc it was built
+// against (so a test can tell which network a given instance belongs to),
+// and lets a test fire "online"/"offline" the same way the real one would.
 type FakeTracker = ReturnType<typeof makeFakeTracker>;
 const trackerInstances: FakeTracker[] = [];
 
-function makeFakeTracker(_irc: unknown, options: unknown) {
+function makeFakeTracker(irc: unknown) {
   const listeners = new Map<string, ((e: { nick: string }) => void)[]>();
   const watched = new Map<string, boolean>();
   let nextWatchResult: unknown;
   return {
+    irc,
     backend: "monitor" as const,
-    options,
     watch: vi.fn((nick: string) => {
       if (nextWatchResult) {
         const r = nextWatchResult;
@@ -57,16 +57,16 @@ function makeFakeTracker(_irc: unknown, options: unknown) {
 }
 
 vi.mock("../src/presence/tracker.js", () => ({
-  createTracker: vi.fn((irc: unknown, options: unknown) => {
-    const tracker = makeFakeTracker(irc, options);
+  createTracker: vi.fn((irc: unknown) => {
+    const tracker = makeFakeTracker(irc);
     trackerInstances.push(tracker);
     return tracker;
   }),
 }));
 
 // store.ts is used for real by default, so persistence tests exercise the
-// actual on-disk format. A single test overrides add()/remove() to throw, to
-// verify the write-failure path without needing a broken filesystem.
+// actual on-disk format. A single test overrides add()/remove()/list() to
+// throw, to verify the write/read-failure paths without a broken filesystem.
 const storeOverrides: { list?: () => void; add?: () => void; remove?: () => void } = {};
 
 vi.mock("../src/notify/store.js", async (importOriginal) => {
@@ -108,12 +108,29 @@ function fakeApi(dir: string) {
   };
 }
 
-function network(uuid: string, name: string, lobbyId: number | null, irc: unknown) {
+/**
+ * A network object shaped like server/models/network.ts: uuid/name/irc are
+ * plain mutable properties (Network.edit() mutates the same instance in
+ * place) and getLobby() reads the current lobby off `this`, so a test can
+ * simulate a rename or a lobby change after the tracker was built.
+ */
+function fakeNetwork(uuid: string, name: string, lobbyId: number | null, irc: unknown) {
   return {
     uuid,
     name,
     irc,
-    getLobby: () => (lobbyId === null ? undefined : { id: lobbyId }),
+    lobby: lobbyId === null ? null : { id: lobbyId },
+    getLobby(this: { lobby: unknown }) {
+      return this.lobby;
+    },
+  };
+}
+
+function fakeClient(user: string, networks: unknown[], extra: Record<string, unknown> = {}) {
+  return {
+    name: user,
+    sendMessage: vi.fn(),
+    client: { networks, ...extra },
   };
 }
 
@@ -144,52 +161,66 @@ describe("plugin entry point", () => {
     const { commands, api } = fakeApi(dir);
     plugin.onServerStart(api as never);
 
-    const sendMessage = vi.fn();
-    const client = { name: "arthur", sendMessage, client: { networks: [] } };
+    const client = fakeClient("arthur", []);
+    const chan = { id: 1 };
 
-    commands.get("notify")!.input(client, { id: 1 }, "notify", ["explode"]);
+    commands.get("notify")!.input(client, { network: undefined, chan }, "notify", ["explode"]);
 
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(String(sendMessage.mock.calls[0][0])).toContain("unknown action");
+    expect(client.sendMessage).toHaveBeenCalledTimes(1);
+    expect(String(client.sendMessage.mock.calls[0][0])).toContain("unknown action");
+    expect(client.sendMessage.mock.calls[0][1]).toBe(chan);
   });
 
-  it("applies the command to the network owning the current channel, not the first one", () => {
+  it("routes to the network The Lounge hands it, not to the first network in the list", () => {
     const { commands, api } = fakeApi(dir);
     plugin.onServerStart(api as never);
 
-    const sendMessage = vi.fn();
-    const ircA = new FakeIrc();
-    const ircB = new FakeIrc();
-    const client = {
-      name: "arthur",
-      sendMessage,
-      client: {
-        networks: [
-          network("uuid-a", "Libera", 1, ircA),
-          network("uuid-b", "BrasIRC", 2, ircB),
-        ],
-      },
-    };
+    const networkA = fakeNetwork("uuid-a", "Libera", 1, new FakeIrc());
+    const networkB = fakeNetwork("uuid-b", "BrasIRC", 2, new FakeIrc());
+    const client = fakeClient("arthur", [networkA, networkB]);
 
-    // chan.id 2 belongs to BrasIRC, the second network.
-    commands.get("notify")!.input(client, { id: 2 }, "notify", ["add", "alice"]);
+    // A non-lobby channel of BrasIRC: nothing about `chan` matches networkB
+    // except that The Lounge itself resolved this command against it.
+    const chan = { id: 999 };
+    commands.get("notify")!.input(client, { network: networkB, chan }, "notify", ["add", "alice"]);
 
-    expect(String(sendMessage.mock.calls[0][0])).toContain("BrasIRC");
-    expect(trackerInstances).toHaveLength(1);
-    expect(trackerInstances[0].watch).toHaveBeenCalledWith("alice");
+    const lastMessage = String(client.sendMessage.mock.calls.at(-1)![0]);
+    expect(lastMessage).toContain("BrasIRC");
+    expect(lastMessage).not.toContain("Libera");
+
+    const brasircTracker = trackerInstances.find((t) => t.irc === networkB.irc);
+    expect(brasircTracker?.watch).toHaveBeenCalledWith("alice");
+  });
+
+  it("seeds a tracker for every network of the client from a single command, restoring watches after a restart", () => {
+    const { commands, api } = fakeApi(dir);
+    plugin.onServerStart(api as never);
+
+    // Pre-populate network A's watch list directly through the real store,
+    // as if it had been saved before a restart.
+    const store = createStore(dir);
+    store.add("arthur", "uuid-seed-a", "carol");
+
+    const networkA = fakeNetwork("uuid-seed-a", "Libera", 1, new FakeIrc());
+    const networkB = fakeNetwork("uuid-seed-b", "BrasIRC", 2, new FakeIrc());
+    const client = fakeClient("arthur", [networkA, networkB]);
+
+    // The command only targets B, but both should get a tracker.
+    commands.get("notify")!.input(client, { network: networkB, chan: { id: 2 } }, "notify", ["list"]);
+
+    expect(trackerInstances).toHaveLength(2);
+    const libera = trackerInstances.find((t) => t.irc === networkA.irc);
+    expect(libera?.watch).toHaveBeenCalledWith("carol");
   });
 
   it("persists an added nick keyed by the network uuid, not its name", () => {
     const { commands, api } = fakeApi(dir);
     plugin.onServerStart(api as never);
 
-    const client = {
-      name: "arthur",
-      sendMessage: vi.fn(),
-      client: { networks: [network("net-uuid-1", "Libera", 1, new FakeIrc())] },
-    };
+    const network = fakeNetwork("net-uuid-1", "Libera", 1, new FakeIrc());
+    const client = fakeClient("arthur", [network]);
 
-    commands.get("notify")!.input(client, { id: 1 }, "notify", ["add", "alice"]);
+    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
 
     const store = createStore(dir);
     expect(store.list("arthur", "net-uuid-1")).toEqual(["alice"]);
@@ -200,14 +231,11 @@ describe("plugin entry point", () => {
     const { commands, api } = fakeApi(dir);
     plugin.onServerStart(api as never);
 
-    const client = {
-      name: "arthur",
-      sendMessage: vi.fn(),
-      client: { networks: [network("net-remove-1", "Libera", 1, new FakeIrc())] },
-    };
+    const network = fakeNetwork("net-remove-1", "Libera", 1, new FakeIrc());
+    const client = fakeClient("arthur", [network]);
 
-    commands.get("notify")!.input(client, { id: 1 }, "notify", ["add", "alice"]);
-    commands.get("notify")!.input(client, { id: 1 }, "notify", ["rm", "alice"]);
+    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
+    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["rm", "alice"]);
 
     expect(trackerInstances[0].unwatch).toHaveBeenCalledWith("alice");
     const store = createStore(dir);
@@ -218,63 +246,74 @@ describe("plugin entry point", () => {
     const { commands, api } = fakeApi(dir);
     plugin.onServerStart(api as never);
 
-    const sendMessage = vi.fn();
-    const client = {
-      name: "arthur",
-      sendMessage,
-      client: { networks: [network("net-list-1", "Libera", 1, new FakeIrc())] },
-    };
+    const network = fakeNetwork("net-list-1", "Libera", 1, new FakeIrc());
+    const client = fakeClient("arthur", [network]);
 
-    commands.get("notify")!.input(client, { id: 1 }, "notify", ["add", "alice"]);
+    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
     trackerInstances[0].fire("online", { nick: "alice" });
-    commands.get("notify")!.input(client, { id: 1 }, "notify", ["list"]);
+    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["list"]);
 
-    const lastMessage = String(sendMessage.mock.calls.at(-1)![0]);
+    const lastMessage = String(client.sendMessage.mock.calls.at(-1)![0]);
     expect(lastMessage).toContain("alice");
     expect(lastMessage).toContain("online");
   });
 
-  it("announces an online nick and pushes to the network's lobby", () => {
+  it("delivers an online notification to the network's current lobby, not the invoking channel, and reflects a rename", () => {
     const { commands, api } = fakeApi(dir);
     plugin.onServerStart(api as never);
 
     const push = vi.fn();
-    const sendMessage = vi.fn();
-    const client = {
-      name: "arthur",
-      sendMessage,
-      client: {
-        networks: [network("net-announce-1", "Libera", 42, new FakeIrc())],
-        manager: { webPush: { push } },
-      },
-    };
+    const network = fakeNetwork("net-announce-1", "Libera", 42, new FakeIrc());
+    const client = fakeClient("arthur", [network], { manager: { webPush: { push } } });
 
-    commands.get("notify")!.input(client, { id: 42 }, "notify", ["add", "alice"]);
+    // Command is typed in some other channel (#help, id 7), not the lobby.
+    commands.get("notify")!.input(client, { network, chan: { id: 7 } }, "notify", ["add", "alice"]);
+
+    // Simulate the user renaming the network and the lobby channel object
+    // being recreated (e.g. after a reconnect) before the presence event.
+    network.name = "Libera Chat";
+    network.lobby = { id: 42 };
+
     trackerInstances[0].fire("online", { nick: "alice" });
 
-    expect(String(sendMessage.mock.calls.at(-1)![0])).toContain("alice is now online");
+    const calls = client.sendMessage.mock.calls;
+    const notification = calls.find((c) => String(c[0]).includes("alice is now online"));
+    expect(notification).toBeDefined();
+    expect(notification![1]).toBe(network.lobby);
+    expect(notification![1]).not.toEqual({ id: 7 });
+
     expect(push).toHaveBeenCalledTimes(1);
     const [, payload] = push.mock.calls[0];
-    expect(payload).toMatchObject({ chanId: 42, body: "alice is now online" });
+    expect(payload).toMatchObject({ chanId: 42, title: "Libera Chat", body: "alice is now online" });
+  });
+
+  it("warns and skips push when a network has no lobby channel", () => {
+    const { commands, api } = fakeApi(dir);
+    plugin.onServerStart(api as never);
+
+    const push = vi.fn();
+    const network = fakeNetwork("net-nolobby-1", "Libera", null, new FakeIrc());
+    const client = fakeClient("arthur", [network], { manager: { webPush: { push } } });
+
+    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
+    trackerInstances[0].fire("online", { nick: "alice" });
+
+    expect(push).not.toHaveBeenCalled();
+    expect(api.Logger.warn).toHaveBeenCalled();
   });
 
   it("reports a limit refusal with the server's limit", () => {
     const { commands, api } = fakeApi(dir);
     plugin.onServerStart(api as never);
 
-    const sendMessage = vi.fn();
-    const client = {
-      name: "arthur",
-      sendMessage,
-      client: { networks: [network("net-limit-1", "Libera", 1, new FakeIrc())] },
-    };
+    const network = fakeNetwork("net-limit-1", "Libera", 1, new FakeIrc());
+    const client = fakeClient("arthur", [network]);
 
-    // First add creates the tracker; script its *next* watch() to refuse.
-    commands.get("notify")!.input(client, { id: 1 }, "notify", ["add", "alice"]);
+    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
     trackerInstances[0].setNextWatchResult({ ok: false, reason: "limit", limit: 5 });
-    commands.get("notify")!.input(client, { id: 1 }, "notify", ["add", "bob"]);
+    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "bob"]);
 
-    const lastMessage = String(sendMessage.mock.calls.at(-1)![0]);
+    const lastMessage = String(client.sendMessage.mock.calls.at(-1)![0]);
     expect(lastMessage).toContain("5");
     expect(lastMessage).toContain("bob");
   });
@@ -283,18 +322,14 @@ describe("plugin entry point", () => {
     const { commands, api } = fakeApi(dir);
     plugin.onServerStart(api as never);
 
-    const sendMessage = vi.fn();
-    const client = {
-      name: "arthur",
-      sendMessage,
-      client: { networks: [network("net-stopped-1", "Libera", 1, new FakeIrc())] },
-    };
+    const network = fakeNetwork("net-stopped-1", "Libera", 1, new FakeIrc());
+    const client = fakeClient("arthur", [network]);
 
-    commands.get("notify")!.input(client, { id: 1 }, "notify", ["add", "alice"]);
+    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
     trackerInstances[0].setNextWatchResult({ ok: false, reason: "stopped" });
-    commands.get("notify")!.input(client, { id: 1 }, "notify", ["add", "bob"]);
+    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "bob"]);
 
-    const lastMessage = String(sendMessage.mock.calls.at(-1)![0]);
+    const lastMessage = String(client.sendMessage.mock.calls.at(-1)![0]);
     expect(lastMessage.toLowerCase()).not.toContain("limit");
     expect(lastMessage).not.toMatch(/\d/);
     expect(lastMessage).toContain("bob");
@@ -308,19 +343,15 @@ describe("plugin entry point", () => {
       throw new Error("disk full");
     };
 
-    const sendMessage = vi.fn();
-    const client = {
-      name: "arthur",
-      sendMessage,
-      client: { networks: [network("net-savefail-1", "Libera", 1, new FakeIrc())] },
-    };
+    const network = fakeNetwork("net-savefail-1", "Libera", 1, new FakeIrc());
+    const client = fakeClient("arthur", [network]);
 
     expect(() =>
-      commands.get("notify")!.input(client, { id: 1 }, "notify", ["add", "alice"]),
+      commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]),
     ).not.toThrow();
 
-    const lastMessage = String(sendMessage.mock.calls.at(-1)![0]);
-    expect(lastMessage).toContain("alice");
+    const lastMessage = String(client.sendMessage.mock.calls.at(-1)![0]);
+    expect(lastMessage).toContain("could not be saved");
     expect(api.Logger.error).toHaveBeenCalled();
   });
 
@@ -328,24 +359,21 @@ describe("plugin entry point", () => {
     const { commands, api } = fakeApi(dir);
     plugin.onServerStart(api as never);
 
-    const client = {
-      name: "arthur",
-      sendMessage: vi.fn(),
-      client: { networks: [network("net-savefail-2", "Libera", 1, new FakeIrc())] },
-    };
+    const network = fakeNetwork("net-savefail-2", "Libera", 1, new FakeIrc());
+    const client = fakeClient("arthur", [network]);
 
-    commands.get("notify")!.input(client, { id: 1 }, "notify", ["add", "alice"]);
+    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
 
     storeOverrides.remove = () => {
       throw new Error("disk full");
     };
 
     expect(() =>
-      commands.get("notify")!.input(client, { id: 1 }, "notify", ["rm", "alice"]),
+      commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["rm", "alice"]),
     ).not.toThrow();
 
-    const lastMessage = String((client.sendMessage as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0]);
-    expect(lastMessage).toContain("alice");
+    const lastMessage = String(client.sendMessage.mock.calls.at(-1)![0]);
+    expect(lastMessage).toContain("could not be saved");
     expect(api.Logger.error).toHaveBeenCalled();
   });
 
@@ -357,37 +385,56 @@ describe("plugin entry point", () => {
       throw new Error("permission denied");
     };
 
-    const sendMessage = vi.fn();
-    const client = {
-      name: "arthur",
-      sendMessage,
-      client: { networks: [network("net-loadfail-1", "Libera", 1, new FakeIrc())] },
-    };
+    const network = fakeNetwork("net-loadfail-1", "Libera", 1, new FakeIrc());
+    const client = fakeClient("arthur", [network]);
 
     expect(() =>
-      commands.get("notify")!.input(client, { id: 1 }, "notify", ["list"]),
+      commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["list"]),
     ).not.toThrow();
 
     expect(api.Logger.error).toHaveBeenCalled();
-    expect(sendMessage.mock.calls.some((c) => String(c[0]).toLowerCase().includes("not watching"))).toBe(true);
+    expect(
+      client.sendMessage.mock.calls.some((c) => String(c[0]).toLowerCase().includes("not watching")),
+    ).toBe(true);
   });
 
-  it("resubscribes on network registration and suspends on close", () => {
+  it("rebuilds the tracker once on the first registration, then only resubscribes on later ones", () => {
     const { commands, api } = fakeApi(dir);
     plugin.onServerStart(api as never);
 
     const irc = new FakeIrc();
-    const client = {
-      name: "arthur",
-      sendMessage: vi.fn(),
-      client: { networks: [network("net-resub-1", "Libera", 1, irc)] },
-    };
+    const network = fakeNetwork("net-rebuild-1", "Libera", 1, irc);
+    const client = fakeClient("arthur", [network]);
 
-    commands.get("notify")!.input(client, { id: 1 }, "notify", ["add", "alice"]);
-    const tracker = trackerInstances[0];
+    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
+    expect(trackerInstances).toHaveLength(1);
+    const first = trackerInstances[0];
 
+    // First "registered": ISUPPORT may not have been known at creation time,
+    // so this rebuilds — the old tracker is stopped, a fresh one is built and
+    // reseeded with whatever was being watched.
     irc.fire("registered", {});
-    expect(tracker.resubscribe).toHaveBeenCalledTimes(1);
+    expect(first.stop).toHaveBeenCalledTimes(1);
+    expect(trackerInstances).toHaveLength(2);
+    const second = trackerInstances[1];
+    expect(second.watch).toHaveBeenCalledWith("alice");
+
+    // A later "registered" (an ordinary reconnect) only resubscribes.
+    irc.fire("registered", {});
+    expect(trackerInstances).toHaveLength(2);
+    expect(second.resubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it("suspends the tracker when the network closes", () => {
+    const { commands, api } = fakeApi(dir);
+    plugin.onServerStart(api as never);
+
+    const irc = new FakeIrc();
+    const network = fakeNetwork("net-close-1", "Libera", 1, irc);
+    const client = fakeClient("arthur", [network]);
+
+    commands.get("notify")!.input(client, { network, chan: { id: 1 } }, "notify", ["add", "alice"]);
+    const tracker = trackerInstances[0];
 
     irc.fire("close", {});
     expect(tracker.suspend).toHaveBeenCalledTimes(1);

@@ -27,6 +27,12 @@ Polling is the floor, not the plan.
 The presence tracker is kept independent of the command so it can be extracted
 into its own package later.
 
+There is no hook in The Lounge's plugin API for a network connecting or for a
+server restart — the plugin can only reach a client through a command someone
+types. So after The Lounge restarts, a user's watches resume on their first
+`/notify` command of any kind (it restores every network's watch list at
+once, not only the one that command targets), not automatically at startup.
+
 ## Licence
 
 MIT
