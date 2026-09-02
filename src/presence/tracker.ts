@@ -54,16 +54,9 @@ export function createTracker(
   irc: IrcClient,
   options: TrackerOptions = {},
 ): PresenceTracker {
-  const now = options.now ?? Date.now;
+  const now = options.now ?? (() => Date.now());
   const flapWindowMs = options.flapWindowMs ?? 60000;
   const name = selectBackendName(irc);
-
-  const backend =
-    name === "monitor"
-      ? createMonitorBackend(irc)
-      : name === "watch"
-        ? createWatchBackend(irc, (nick) => options.onLimitReached?.(nick))
-        : createIsonBackend(irc, options.pollIntervalMs ?? 30000);
 
   const emitter = new Emitter();
   const watched = new Set<string>();
@@ -95,6 +88,36 @@ export function createTracker(
     lastReported.set(nick, now());
     emitter.emit(isOnline ? "online" : "offline", { nick });
   }
+
+  /**
+   * Drops every trace of a nick from the tracker's own bookkeeping. Shared by
+   * unwatch() and the WATCH "list full" callback below: a nick the server
+   * refused was never actually subscribed, so it must not keep occupying a
+   * slot in the limit check or lingering in list() either. Returns whether
+   * the nick was tracked at all, the same way Set.delete does — the caller
+   * decides what (if anything) to do on the wire.
+   */
+  function forget(nick: string): boolean {
+    if (!watched.delete(nick)) return false;
+    state.delete(nick);
+    announced.delete(nick);
+    lastReported.delete(nick);
+    clearFlapTimer(nick);
+    return true;
+  }
+
+  const backend =
+    name === "monitor"
+      ? createMonitorBackend(irc)
+      : name === "watch"
+        ? createWatchBackend(irc, (nick) => {
+            // The server never actually subscribed this nick — forget it
+            // locally too, or it keeps consuming a slot in watch()'s limit
+            // check forever while contributing nothing.
+            forget(nick);
+            options.onLimitReached?.(nick);
+          })
+        : createIsonBackend(irc, options.pollIntervalMs ?? 30000);
 
   const handle = (event: PresenceEventName) => ({ nick }: PresenceEvent) => {
     if (!watched.has(nick)) return;
@@ -148,11 +171,7 @@ export function createTracker(
     },
 
     unwatch(nick) {
-      if (!watched.delete(nick)) return;
-      state.delete(nick);
-      announced.delete(nick);
-      lastReported.delete(nick);
-      clearFlapTimer(nick);
+      if (!forget(nick)) return;
       backend.remove([nick]);
     },
 

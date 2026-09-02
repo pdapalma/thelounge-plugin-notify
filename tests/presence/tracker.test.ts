@@ -7,9 +7,19 @@ describe("presence tracker", () => {
   afterEach(() => vi.useRealTimers());
 
   it("picks the backend the network supports", () => {
-    expect(createTracker(new FakeIrc({ MONITOR: "100" })).backend).toBe("monitor");
-    expect(createTracker(new FakeIrc({ WATCH: "30" })).backend).toBe("watch");
-    expect(createTracker(new FakeIrc({})).backend).toBe("ison");
+    const monitorTracker = createTracker(new FakeIrc({ MONITOR: "100" }));
+    const watchTracker = createTracker(new FakeIrc({ WATCH: "30" }));
+    // ISON polls on a setInterval; leaving it running would leak a timer past
+    // this test, so every tracker here gets stopped before we're done.
+    const isonTracker = createTracker(new FakeIrc({}));
+
+    expect(monitorTracker.backend).toBe("monitor");
+    expect(watchTracker.backend).toBe("watch");
+    expect(isonTracker.backend).toBe("ison");
+
+    monitorTracker.stop();
+    watchTracker.stop();
+    isonTracker.stop();
   });
 
   it("subscribes a watched nick on the network", () => {
@@ -367,5 +377,114 @@ describe("presence tracker", () => {
     expect(result).toEqual({ ok: true });
     expect(irc.sent).toEqual([]);
     expect(tracker.list()).toEqual([]);
+  });
+
+  // --- Fix round 1 addendum: Important 3 — a server-refused nick must free its slot ---
+
+  it("frees the slot when the server refuses a subscription, so it does not block later watches", () => {
+    const irc = new FakeIrc({ WATCH: "2" });
+    const onLimitReached = vi.fn();
+    const tracker = createTracker(irc, { onLimitReached });
+
+    expect(tracker.watch("a")).toEqual({ ok: true });
+    expect(tracker.watch("b")).toEqual({ ok: true });
+    // The server itself refuses "b" — the tracker must stop counting it
+    // against the limit, or a nick nothing is watching blocks one that could
+    // otherwise fit.
+    irc.fireNumeric("512", ["me", "b", "Too many WATCH entries"]);
+
+    expect(tracker.list()).toEqual([{ nick: "a", online: false }]);
+    expect(onLimitReached).toHaveBeenCalledWith("b");
+
+    // With "b" freed, a genuinely new nick fits within the limit of 2.
+    expect(tracker.watch("c")).toEqual({ ok: true });
+  });
+
+  // --- Fix round 1 addendum: minors ---
+
+  it("uses the injected now(), not the system clock, to decide the flap window", () => {
+    let clock = 0;
+    const now = () => clock;
+    const irc = new FakeIrc({ MONITOR: "100" });
+    const tracker = createTracker(irc, { flapWindowMs: 60000, now });
+    const online = vi.fn();
+    const offline = vi.fn();
+    tracker.on("online", online);
+    tracker.on("offline", offline);
+    tracker.watch("alice");
+
+    irc.fire("users online", { nicks: ["alice"] }); // clock=0: announced
+    irc.fire("users offline", { nicks: ["alice"] }); // clock=0: suppressed
+    clock = 10000; // 10s later per the injected clock — still inside the window
+    irc.fire("users online", { nicks: ["alice"] }); // suppressed again
+
+    expect(online).toHaveBeenCalledTimes(1);
+    expect(offline).not.toHaveBeenCalled();
+
+    clock = 70000; // 70s later per the injected clock — outside the window
+    irc.fire("users offline", { nicks: ["alice"] }); // reported: judged by now(), not the system clock
+
+    expect(offline).toHaveBeenCalledTimes(1);
+
+    tracker.stop();
+  });
+
+  it("watch() of an already-watched nick is a no-op that still reports ok", () => {
+    const irc = new FakeIrc({ MONITOR: "100" });
+    const tracker = createTracker(irc);
+    tracker.watch("alice");
+    irc.sent.length = 0;
+
+    const result = tracker.watch("alice");
+
+    expect(result).toEqual({ ok: true });
+    expect(irc.sent).toEqual([]);
+  });
+
+  it("unwatch() of an unknown nick is a no-op", () => {
+    const irc = new FakeIrc({ MONITOR: "100" });
+    const tracker = createTracker(irc);
+
+    tracker.unwatch("nobody");
+
+    expect(irc.sent).toEqual([]);
+    expect(tracker.list()).toEqual([]);
+  });
+
+  it("stop() is idempotent", () => {
+    const irc = new FakeIrc({ MONITOR: "100" });
+    const tracker = createTracker(irc);
+    tracker.watch("alice");
+
+    tracker.stop();
+    tracker.stop();
+
+    expect(irc.listenerCount("users online")).toBe(0);
+    expect(irc.listenerCount("users offline")).toBe(0);
+  });
+
+  it("resubscribe() called twice in a row is safe", () => {
+    const irc = new FakeIrc({ MONITOR: "100" });
+    const tracker = createTracker(irc);
+    tracker.watch("alice");
+    irc.sent.length = 0;
+
+    tracker.resubscribe();
+    tracker.resubscribe();
+
+    expect(irc.sent).toEqual(["MONITOR + alice", "MONITOR + alice"]);
+    expect(irc.listenerCount("users online")).toBe(1);
+    expect(irc.listenerCount("users offline")).toBe(1);
+  });
+
+  it("never refuses on a backend with no limit", () => {
+    const irc = new FakeIrc({}); // ison: limit is null
+    const tracker = createTracker(irc);
+
+    for (let i = 0; i < 50; i++) {
+      expect(tracker.watch(`nick${i}`)).toEqual({ ok: true });
+    }
+
+    tracker.stop();
   });
 });
