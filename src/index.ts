@@ -123,13 +123,21 @@ function buildTracker(
  * different host, a round-robin DNS pool landing on a differently-capable
  * server): re-deriving it only once would leave that later change pinned
  * forever. `resubscribe()` already clears `state`/`announced`/`lastReported`
- * on every reconnect (src/presence/tracker.ts), so a full rebuild is
- * behaviorally equivalent to it plus a re-selected backend — one extra
- * allocation per reconnect, correct for every ordering. A rebuild always
- * reseeds from the store rather than the old tracker's `list()`: the store
- * is the single source of truth, using it unifies this path with the
- * ordinary restore path, and it avoids depending on the state of a tracker
- * that is about to be stopped.
+ * on every reconnect (src/presence/tracker.ts), so for that bookkeeping and
+ * for backend selection a full rebuild is behaviorally equivalent to it —
+ * one extra allocation per reconnect, correct for every ordering.
+ *
+ * It is not equivalent for the watched-nick list, and that difference is
+ * deliberate, not incidental: a rebuild always reseeds from the store
+ * (the single source of truth) rather than the old tracker's `list()`,
+ * whereas `resubscribe()` never touches `watched` at all. `watch()`/
+ * `unwatch()` run before `store.add()`/`remove()`, so a store-write failure
+ * — the "could not be saved" path — leaves the in-memory tracker and the
+ * store disagreeing. Reseeding from the store on every reconnect means that
+ * disagreement reverts at the *next* reconnect rather than surviving until
+ * the next restart, including an unpersisted removal reappearing as
+ * watched. That is more honest than the alternative: the user was already
+ * told the change might not have been saved.
  *
  * I found no code path in this Lounge version that replaces a network's
  * `irc` object after creation (`createIrcFramework`, which does `this.irc =

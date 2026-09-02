@@ -471,6 +471,56 @@ describe("plugin entry point", () => {
     expect(api.Logger.error).toHaveBeenCalled();
   });
 
+  it("reverts a watch that failed to persist at the next reconnect, not at the next restart", () => {
+    const { commands, api } = fakeApi(dir);
+    plugin.onServerStart(api as never);
+
+    const irc = new FakeIrc();
+    const network = fakeNetwork("net-revert-add-1", "Libera", 1, irc);
+    const client = fakeClient("arthur", [network]);
+
+    storeOverrides.add = () => {
+      throw new Error("disk full");
+    };
+
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]);
+    // In memory the watch went through even though the store write failed.
+    expect(trackerInstances[0].watch).toHaveBeenCalledWith("alice");
+
+    delete storeOverrides.add;
+    irc.fire("registered", {});
+
+    // The rebuild reseeds from the store, which never actually got "alice".
+    expect(trackerInstances).toHaveLength(2);
+    expect(trackerInstances[1].watch).not.toHaveBeenCalledWith("alice");
+  });
+
+  it("an unwatch that failed to persist is undone by reappearing at the next reconnect", () => {
+    const { commands, api } = fakeApi(dir);
+    plugin.onServerStart(api as never);
+
+    const irc = new FakeIrc();
+    const network = fakeNetwork("net-revert-rm-1", "Libera", 1, irc);
+    const client = fakeClient("arthur", [network]);
+
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["add", "alice"]);
+
+    storeOverrides.remove = () => {
+      throw new Error("disk full");
+    };
+    commands.get("notify")!.input(client, { network, chan: fakeChan(1) }, "notify", ["rm", "alice"]);
+    // In memory the unwatch went through even though the store write failed.
+    expect(trackerInstances[0].unwatch).toHaveBeenCalledWith("alice");
+
+    delete storeOverrides.remove;
+    irc.fire("registered", {});
+
+    // The rebuild reseeds from the store, which still has "alice" — the
+    // failed removal never actually took effect there.
+    expect(trackerInstances).toHaveLength(2);
+    expect(trackerInstances[1].watch).toHaveBeenCalledWith("alice");
+  });
+
   it("starts an empty tracker rather than crashing when the saved list can't be read", () => {
     const { commands, api } = fakeApi(dir);
     plugin.onServerStart(api as never);
