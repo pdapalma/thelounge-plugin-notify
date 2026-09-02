@@ -1,5 +1,6 @@
 import { Emitter } from "../emitter.js";
 import { nicksOf } from "../nicklist.js";
+import { parseMonlistFull } from "../monlistfull-parser.js";
 import { parseLimit } from "../select.js";
 import type { IrcClient, PresenceBackend } from "../types.js";
 
@@ -12,12 +13,20 @@ import type { IrcClient, PresenceBackend } from "../types.js";
  * priming sweep is needed.
  *
  * `onFull` exists because the advertised `MONITOR=<n>` ceiling is not
- * necessarily the server's real one: irc-framework maps numeric 734
- * (ERR_MONLISTFULL) to an `irc error` event with `error: "monitor_list_full"`
- * (`commands/handlers/generics.js`), which this listens for so a nick that
- * never actually got subscribed does not sit in the caller's watched set
- * forever with no one told. Given the same `onFull` shape as WATCH, the
- * tracker wires both through the same forget()/onLimitReached path.
+ * necessarily the server's real one. This does *not* use irc-framework's
+ * `"irc error"` event for numeric 734 (ERR_MONLISTFULL): that event is built
+ * by a generic mapper that only extracts the numeric's *last* raw param,
+ * which for 734 is the trailing human message (`:Monitor list is full.`),
+ * not the refused nicks — those live in an earlier param the mapper never
+ * exposes. Confirmed via irc-framework's own line parser (`irclineparser.js`):
+ * for `734 <client> <limit> <targets> :reason`, `params` excludes the
+ * command but includes the client's own nick as `params[0]`, so the targets
+ * are `params[2]`. This listens for `"raw"` instead — irc-framework
+ * re-emits every incoming line as `{line, from_server: true}` regardless of
+ * whether it also handles that line itself — and parses the line directly
+ * with `parseMonlistFull`, which is exact rather than a guess. Given the
+ * same `onFull` shape as WATCH, the tracker wires both through the same
+ * forget()/onLimitReached path.
  */
 export function createMonitorBackend(
   irc: IrcClient,
@@ -36,19 +45,13 @@ export function createMonitorBackend(
     for (const nick of nicksOf(data)) emitter.emit("offline", { nick });
   };
 
-  const onIrcError = (data: unknown) => {
+  const onRaw = (data: unknown) => {
     if (!running) return;
-    const err = data as { error?: unknown; reason?: unknown };
-    if (err?.error !== "monitor_list_full") return;
-    // irc-framework's generic error mapper hands back the numeric's last raw
-    // param as `reason` without knowing what it means for this particular
-    // numeric; for ERR_MONLISTFULL that is the refused nick(s), comma
-    // separated. Not verified against a live "list actually full" reply —
-    // see the report.
-    const reason = typeof err.reason === "string" ? err.reason : "";
-    for (const nick of reason.split(",").map((n) => n.trim()).filter(Boolean)) {
-      onFull?.(nick);
-    }
+    const { line, from_server } = (data as { line?: unknown; from_server?: unknown }) ?? {};
+    if (from_server !== true || typeof line !== "string") return;
+    const nicks = parseMonlistFull(line);
+    if (!nicks) return;
+    for (const nick of nicks) onFull?.(nick);
   };
 
   return {
@@ -70,14 +73,14 @@ export function createMonitorBackend(
       running = true;
       irc.on("users online", onOnline);
       irc.on("users offline", onOffline);
-      irc.on("irc error", onIrcError);
+      irc.on("raw", onRaw);
     },
 
     stop() {
       running = false;
       irc.removeListener("users online", onOnline);
       irc.removeListener("users offline", onOffline);
-      irc.removeListener("irc error", onIrcError);
+      irc.removeListener("raw", onRaw);
     },
 
     on(event, listener) {

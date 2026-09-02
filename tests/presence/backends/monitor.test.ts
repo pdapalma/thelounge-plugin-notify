@@ -59,19 +59,19 @@ describe("monitor backend", () => {
 
     expect(irc.listenerCount("users online")).toBe(0);
     expect(irc.listenerCount("users offline")).toBe(0);
-    expect(irc.listenerCount("irc error")).toBe(0);
+    expect(irc.listenerCount("raw")).toBe(0);
 
     backend.start();
 
     expect(irc.listenerCount("users online")).toBe(1);
     expect(irc.listenerCount("users offline")).toBe(1);
-    expect(irc.listenerCount("irc error")).toBe(1);
+    expect(irc.listenerCount("raw")).toBe(1);
 
     backend.stop();
 
     expect(irc.listenerCount("users online")).toBe(0);
     expect(irc.listenerCount("users offline")).toBe(0);
-    expect(irc.listenerCount("irc error")).toBe(0);
+    expect(irc.listenerCount("raw")).toBe(0);
   });
 
   it("strips a mask from an offline nick, in case a server sends one", () => {
@@ -91,48 +91,63 @@ describe("monitor backend", () => {
     expect(seen).toHaveBeenCalledWith({ nick: "carol" });
   });
 
-  it("reports a monitor_list_full error through onFull", () => {
+  // These fire "raw" with an actual 734 line rather than "irc error", and
+  // deliberately do NOT also fire "irc error" alongside it: irc-framework's
+  // own generic mapper for ERR_MONLISTFULL produces exactly
+  // {error: "monitor_list_full", reason: <last raw param>} with no params
+  // array at all (verified against commands/handlers/generics.js) — that
+  // event is not usable here (the refused nicks are in an earlier param the
+  // mapper never exposes), which is why this backend does not listen for it.
+  // Pinning the "raw" route this way is what stops a future change from
+  // silently reintroducing a dependency on that unusable event.
+  it("reports the refused nick(s) parsed from a raw 734 line", () => {
     const irc = new FakeIrc({ MONITOR: "100" });
     const onFull = vi.fn();
     const backend = createMonitorBackend(irc, onFull);
     backend.start();
 
-    irc.fire("irc error", { error: "monitor_list_full", reason: "dave" });
-
-    expect(onFull).toHaveBeenCalledWith("dave");
-  });
-
-  it("reports every refused nick when monitor_list_full names more than one", () => {
-    const irc = new FakeIrc({ MONITOR: "100" });
-    const onFull = vi.fn();
-    const backend = createMonitorBackend(irc, onFull);
-    backend.start();
-
-    irc.fire("irc error", { error: "monitor_list_full", reason: "dave,erin" });
+    irc.fire("raw", {
+      line: ":irc.example.net 734 myself 100 dave,erin :Monitor list is full.",
+      from_server: true,
+    });
 
     expect(onFull).toHaveBeenCalledWith("dave");
     expect(onFull).toHaveBeenCalledWith("erin");
   });
 
-  it("ignores an unrelated irc error", () => {
+  it("ignores an unrelated raw line", () => {
     const irc = new FakeIrc({ MONITOR: "100" });
     const onFull = vi.fn();
     const backend = createMonitorBackend(irc, onFull);
     backend.start();
 
-    irc.fire("irc error", { error: "banned_from_network", reason: -1 });
+    irc.fire("raw", { line: ":irc.example.net PRIVMSG #chan :hello", from_server: true });
 
     expect(onFull).not.toHaveBeenCalled();
   });
 
-  it("does not report monitor_list_full after stop", () => {
+  it("ignores a raw line we sent ourselves", () => {
+    const irc = new FakeIrc({ MONITOR: "100" });
+    const onFull = vi.fn();
+    const backend = createMonitorBackend(irc, onFull);
+    backend.start();
+
+    irc.fire("raw", { line: "MONITOR + dave", from_server: false });
+
+    expect(onFull).not.toHaveBeenCalled();
+  });
+
+  it("does not report a full list after stop", () => {
     const irc = new FakeIrc({ MONITOR: "100" });
     const onFull = vi.fn();
     const backend = createMonitorBackend(irc, onFull);
     backend.start();
     backend.stop();
 
-    irc.fire("irc error", { error: "monitor_list_full", reason: "dave" });
+    irc.fire("raw", {
+      line: ":irc.example.net 734 myself 100 dave :Monitor list is full.",
+      from_server: true,
+    });
 
     expect(onFull).not.toHaveBeenCalled();
   });
