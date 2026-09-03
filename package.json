@@ -1,8 +1,13 @@
 {
   "name": "thelounge-plugin-notify",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A /notify command for The Lounge: get told when someone comes online.",
-  "keywords": ["thelounge", "thelounge-plugin", "irc", "notify"],
+  "keywords": [
+    "thelounge",
+    "thelounge-plugin",
+    "irc",
+    "notify"
+  ],
   "license": "MIT",
   "author": "Arthur Hess",
   "repository": {
@@ -12,7 +17,9 @@
   "homepage": "https://github.com/arthurhess/thelounge-plugin-notify#readme",
   "bugs": "https://github.com/arthurhess/thelounge-plugin-notify/issues",
   "main": "dist/index.js",
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "thelounge": {
     "type": "plugin",
     "name": "notify",

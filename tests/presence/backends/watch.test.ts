@@ -90,15 +90,15 @@ describe("watch backend", () => {
     const irc = new FakeIrc({ WATCH: "30" });
     const backend = createWatchBackend(irc);
 
-    expect(irc.listenerCount("unknown command")).toBe(0);
+    expect(irc.listenerCount("raw")).toBe(0);
 
     backend.start();
 
-    expect(irc.listenerCount("unknown command")).toBe(1);
+    expect(irc.listenerCount("raw")).toBe(1);
 
     backend.stop();
 
-    expect(irc.listenerCount("unknown command")).toBe(0);
+    expect(irc.listenerCount("raw")).toBe(0);
   });
 
   it("goes quiet after stop", () => {
@@ -112,5 +112,55 @@ describe("watch backend", () => {
     irc.fireNumeric("600", ["me", "alice", "u", "h", "1", "logged online"]);
 
     expect(seen).not.toHaveBeenCalled();
+  });
+
+  // Regression: The Lounge's own unhandled.js listens for "unknown command"
+  // and calls params.shift() to drop the client's own nick before display.
+  // Every listener receives the same message object, and The Lounge registers
+  // first — when the network connects, before any plugin exists — so a
+  // consumer reading that event positionally sees every index shifted by one.
+  // In production this reported the watched user's *host* as their nick, the
+  // tracker dropped the event as unwatched, and the nick stayed offline
+  // forever with nothing logged. This drives the real 604 line BrasIRC sends.
+  it("reads the nick correctly even when another listener mutates the message", () => {
+    const irc = new FakeIrc({ WATCH: "30" });
+
+    // Registered before the backend, exactly as The Lounge's handler is.
+    irc.on("unknown command", (data) => {
+      const msg = data as { params: string[] };
+      if (msg.params[0] === "arthur") msg.params.shift();
+    });
+
+    const backend = createWatchBackend(irc);
+    const online = vi.fn();
+    backend.on("online", online);
+    backend.start();
+
+    irc.fireNumeric("604", [
+      "arthur",
+      "rockcavera",
+      "2,15m4IR8C1.rockcavera.tk",
+      "2,15m4IR8C1.rockcavera.tk",
+      "1788398577",
+      "is online",
+    ]);
+
+    expect(online).toHaveBeenCalledTimes(1);
+    expect(online).toHaveBeenCalledWith({ nick: "rockcavera" });
+  });
+
+  it("ignores a raw line we sent ourselves", () => {
+    const irc = new FakeIrc({ WATCH: "30" });
+    const backend = createWatchBackend(irc);
+    const online = vi.fn();
+    backend.on("online", online);
+    backend.start();
+
+    irc.fire("raw", {
+      line: ":srv 604 arthur alice u h 1 :is online",
+      from_server: false,
+    });
+
+    expect(online).not.toHaveBeenCalled();
   });
 });

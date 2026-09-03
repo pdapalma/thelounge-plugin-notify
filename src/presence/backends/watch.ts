@@ -1,16 +1,22 @@
 import { Emitter } from "../emitter.js";
+import { parseIrcLine } from "../irc-line.js";
 import { parseLimit } from "../select.js";
 import { parseWatchNumeric } from "../watch-parser.js";
 import type { IrcClient, PresenceBackend } from "../types.js";
 
-type UnknownCommand = { command?: unknown; params?: unknown };
+type RawLine = { line?: unknown; from_server?: unknown };
 
 /**
  * WATCH backend, for UnrealIRCd/InspIRCd networks.
  *
- * irc-framework has no WATCH support, so we read the raw numerics off the
- * `unknown command` event — the same one The Lounge's unhandled.js listens to
- * — and decode them with parseWatchNumeric.
+ * irc-framework has no WATCH support, so these numerics arrive undecoded. We
+ * read them off the `raw` event rather than `unknown command`, because that
+ * event hands every listener the *same* message object and The Lounge's own
+ * unhandled.js mutates it — `params.shift()`, to drop the client's own nick
+ * before display. It registers when the network connects, before any plugin,
+ * so it always runs first: reading `params` positionally there yielded the
+ * watched user's host instead of their nick, and the tracker silently dropped
+ * every event. `raw` carries a string, which nothing can rewrite underneath us.
  *
  * `onFull` exists because a full list is not a presence event: the caller has
  * to tell the user their nick was never actually subscribed, rather than leave
@@ -23,15 +29,15 @@ export function createWatchBackend(
   const emitter = new Emitter();
   let running = false;
 
-  const onCommand = (data: unknown) => {
+  const onRaw = (data: unknown) => {
     if (!running) return;
-    const { command, params } = (data as UnknownCommand) ?? {};
-    if (typeof command !== "string" || !Array.isArray(params)) return;
+    const { line, from_server } = (data as RawLine) ?? {};
+    if (from_server !== true || typeof line !== "string") return;
 
-    const event = parseWatchNumeric(
-      command,
-      params.filter((p): p is string => typeof p === "string"),
-    );
+    const parsed = parseIrcLine(line);
+    if (!parsed) return;
+
+    const event = parseWatchNumeric(parsed.command, parsed.params);
     if (!event) return;
 
     if (event.type === "full") {
@@ -58,12 +64,12 @@ export function createWatchBackend(
     start() {
       if (running) return;
       running = true;
-      irc.on("unknown command", onCommand);
+      irc.on("raw", onRaw);
     },
 
     stop() {
       running = false;
-      irc.removeListener("unknown command", onCommand);
+      irc.removeListener("raw", onRaw);
     },
 
     on(event, listener) {
