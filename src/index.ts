@@ -89,7 +89,7 @@ function buildTracker(
 
   tracker.on("online", ({ nick }) => {
     const fresh = handle.refresh() ?? handle;
-    const text = nick + "\x0303 is now online\x0f";
+    const text = "\x0303" + nick + " is now online\x0f";
     notifyLobby(client, fresh, api, text);
     if (fresh.lobbyId !== null) {
       sendPush(client, { chanId: fresh.lobbyId, title: fresh.name, body: text });
@@ -100,7 +100,7 @@ function buildTracker(
 
   tracker.on("offline", ({ nick }) => {
     const fresh = handle.refresh() ?? handle;
-    notifyLobby(client, fresh, api, nick + "\x0304 went offline\x0f");
+    notifyLobby(client, fresh, api, "\x0304" + nick + " went offline\x0f");
   });
 
   for (const nick of seedNicks) tracker.watch(nick);
