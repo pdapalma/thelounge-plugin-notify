@@ -101,7 +101,7 @@ function buildTracker(
 
   tracker.on("offline", ({ nick }) => {
     const fresh = handle.refresh() ?? handle;
-    const text = nick + " went offline;
+    const text = nick + " went offline";
     const coloredText = "\x0304" + text + "\x0f";
     notifyLobby(client, fresh, api, coloredText);
   });
